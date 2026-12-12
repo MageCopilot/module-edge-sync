@@ -43,4 +43,11 @@
                 type="MageCopilot\EdgeSync\Plugin\ProductDeleteSyncPlugin"
                 sortOrder="100"/>
     </type>
+
+    <!-- Observer to publish product upserts to RabbitMQ after DB transaction commit -->
+    <type name="MageCopilot\EdgeSync\Observer\ProductSaveCommitAfterObserver">
+        <arguments>
+            <argument name="publisher" xsi:type="object">Magento\Framework\MessageQueue\PublisherInterface</argument>
+        </arguments>
+    </type>
 </config>

@@ -46,14 +46,27 @@ class ConsumerDiWiringTest extends TestCase
         );
         $this->assertNotEmpty($prefs, 'EdgeSync di.xml must declare default TransientBufferInterface preference');
 
+        $revenueGuardDi = dirname(__DIR__, 5) . '/RevenueGuard/etc/di.xml';
         $coreDi = dirname(__DIR__, 5) . '/Core/etc/di.xml';
-        if (file_exists($coreDi)) {
-            $coreXml = simplexml_load_file($coreDi);
-            $this->assertNotFalse($coreXml);
-            $corePrefs = $coreXml->xpath(
-                sprintf('/config/preference[@for="%s"]', TransientBufferInterface::class)
+        $overrideFiles = array_filter([$revenueGuardDi, $coreDi], 'file_exists');
+
+        if ($overrideFiles !== []) {
+            $foundOverride = false;
+            foreach ($overrideFiles as $overrideDi) {
+                $overrideXml = simplexml_load_file($overrideDi);
+                $this->assertNotFalse($overrideXml);
+                $overridePrefs = $overrideXml->xpath(
+                    sprintf('/config/preference[@for="%s"]', TransientBufferInterface::class)
+                );
+                if (!empty($overridePrefs)) {
+                    $foundOverride = true;
+                    break;
+                }
+            }
+            $this->assertTrue(
+                $foundOverride,
+                'RevenueGuard or Core di.xml must override TransientBufferInterface preference when installed'
             );
-            $this->assertNotEmpty($corePrefs, 'Core di.xml must override TransientBufferInterface preference');
         }
     }
 }

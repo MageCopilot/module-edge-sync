@@ -5,6 +5,15 @@ All notable changes to `magecopilot/module-edge-sync` will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-12
+
+### Added
+- **Post-Commit Product Sync Observer**: Added `Observer\ProductSaveCommitAfterObserver` (`etc/events.xml` and `etc/di.xml`) with unit test coverage to publish product upserts reliably after Admin/save DB transaction commit.
+
+### Fixed
+- **Typesense Float Encoding & Nested Schema**: Added `JSON_PRESERVE_ZERO_FRACTION` in `Model\Client\TypesenseClient` and declared nested `variants.*`, `bundle_options.*`, and `tier_prices.*` numeric field definitions in `Model\Schema\ProductSchema`.
+- **DI Wiring Unit Test**: Updated `ConsumerDiWiringTest` to recognize `TransientBufferInterface` DI overrides in either `MageCopilot_RevenueGuard` or `MageCopilot_Core` when present.
+
 ## [1.1.0] - 2026-11-17
 
 ### Upgrade Note

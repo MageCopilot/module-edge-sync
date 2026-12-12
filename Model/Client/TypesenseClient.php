@@ -92,7 +92,7 @@ class TypesenseClient
 
         $lines = [];
         foreach ($documents as $doc) {
-            $lines[] = json_encode($doc, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            $lines[] = json_encode($doc, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
         }
         $jsonlBody = implode("\n", $lines);
 
