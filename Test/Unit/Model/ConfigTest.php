@@ -8,19 +8,20 @@ use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Encryption\EncryptorInterface;
 use Magento\Store\Model\ScopeInterface;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 
 class ConfigTest extends TestCase
 {
     private ScopeConfigInterface&MockObject $scopeConfigMock;
-    private EncryptorInterface&MockObject $encryptorMock;
+    private EncryptorInterface&Stub $encryptorStub;
     private Config $config;
 
     protected function setUp(): void
     {
         $this->scopeConfigMock = $this->createMock(ScopeConfigInterface::class);
-        $this->encryptorMock = $this->createMock(EncryptorInterface::class);
-        $this->config = new Config($this->scopeConfigMock, $this->encryptorMock);
+        $this->encryptorStub = $this->createStub(EncryptorInterface::class);
+        $this->config = new Config($this->scopeConfigMock, $this->encryptorStub);
     }
 
     public function testIsEnabledReturnsTrueWhenConfigured(): void
@@ -99,5 +100,31 @@ class ConfigTest extends TestCase
 
         $this->assertSame(250, $this->config->getBatchSize());
         $this->assertSame(500, $this->config->getBatchSize());
+    }
+
+    public function testGetMassiveBatchThresholdReturnsConfiguredOrDefault(): void
+    {
+        $this->scopeConfigMock->expects($this->exactly(2))
+            ->method('getValue')
+            ->with('magecopilot_edgesync/mview/massive_batch_threshold', ScopeInterface::SCOPE_STORE, null)
+            ->willReturnOnConsecutiveCalls(0, 2500);
+
+        $this->assertSame(5000, $this->config->getMassiveBatchThreshold());
+        $this->assertSame(2500, $this->config->getMassiveBatchThreshold());
+    }
+
+    public function testGetNodesParsesCommaListAndFallsBackToHost(): void
+    {
+        $this->scopeConfigMock->expects($this->once())
+            ->method('getValue')
+            ->willReturnMap([
+                ['magecopilot_edgesync/general/typesense_nodes', ScopeInterface::SCOPE_STORE, null, 'https://ts1.example.com/, https://ts2.example.com, https://ts1.example.com'],
+            ]);
+
+        $nodes = $this->config->getNodes();
+        $this->assertSame(['https://ts1.example.com', 'https://ts2.example.com'], $nodes);
+
+        $fallbackConfig = new Config($this->createStub(ScopeConfigInterface::class), $this->encryptorStub);
+        $this->assertSame(['http://typesense:8108'], $fallbackConfig->getNodes());
     }
 }

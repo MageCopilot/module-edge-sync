@@ -19,7 +19,7 @@ class SourceItemsSaveSyncPluginTest extends TestCase
     protected function setUp(): void
     {
         $this->publisherMock = $this->createMock(Publisher::class);
-        $this->loggerMock = $this->createMock(LoggerInterface::class);
+        $this->loggerMock = $this->createStub(LoggerInterface::class);
 
         $this->plugin = new SourceItemsSaveSyncPlugin(
             $this->publisherMock,
@@ -29,15 +29,15 @@ class SourceItemsSaveSyncPluginTest extends TestCase
 
     public function testAfterExecutePublishesAffectedSkus(): void
     {
-        $subject = $this->createMock(SourceItemsSaveInterface::class);
+        $subject = $this->createStub(SourceItemsSaveInterface::class);
 
-        $item1 = $this->createMock(SourceItemInterface::class);
+        $item1 = $this->createStub(SourceItemInterface::class);
         $item1->method('getSku')->willReturn('SKU-100');
 
-        $item2 = $this->createMock(SourceItemInterface::class);
+        $item2 = $this->createStub(SourceItemInterface::class);
         $item2->method('getSku')->willReturn('SKU-200');
 
-        $itemDuplicate = $this->createMock(SourceItemInterface::class);
+        $itemDuplicate = $this->createStub(SourceItemInterface::class);
         $itemDuplicate->method('getSku')->willReturn('SKU-100');
 
         $this->publisherMock->expects($this->once())
@@ -45,7 +45,9 @@ class SourceItemsSaveSyncPluginTest extends TestCase
             ->with($this->callback(function (array $payload) {
                 return $payload['type'] === 'stock_delta_update'
                     && $payload['skus'] === ['SKU-100', 'SKU-200']
-                    && isset($payload['timestamp']);
+                    && isset($payload['timestamp'])
+                    && isset($payload['updated_at_ms'])
+                    && is_int($payload['updated_at_ms']);
             }));
 
         $this->plugin->afterExecute(
@@ -57,7 +59,7 @@ class SourceItemsSaveSyncPluginTest extends TestCase
 
     public function testAfterExecuteDoesNothingWhenNoItems(): void
     {
-        $subject = $this->createMock(SourceItemsSaveInterface::class);
+        $subject = $this->createStub(SourceItemsSaveInterface::class);
 
         $this->publisherMock->expects($this->never())
             ->method('publish');

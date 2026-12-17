@@ -2,7 +2,10 @@
 <config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:module:Magento_Cron:etc/crontab.xsd">
     <group id="default">
         <job name="magecopilot_edgesync_price_window_check" instance="MageCopilot\EdgeSync\Cron\PriceWindowCheck" method="execute">
-            <schedule>5 0 * * *</schedule>
+            <schedule>5 * * * *</schedule>
+        </job>
+        <job name="magecopilot_edgesync_mview_dispatch" instance="MageCopilot\EdgeSync\Cron\MviewChangelogDispatcher" method="execute">
+            <schedule>* * * * *</schedule>
         </job>
     </group>
 </config>

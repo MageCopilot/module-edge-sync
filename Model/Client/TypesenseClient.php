@@ -3,18 +3,34 @@ declare(strict_types=1);
 
 namespace MageCopilot\EdgeSync\Model\Client;
 
+use GuzzleHttp\Client;
+use GuzzleHttp\Exception\GuzzleException;
 use MageCopilot\EdgeSync\Exception\TransientSyncException;
 use MageCopilot\EdgeSync\Model\Config;
 use Psr\Log\LoggerInterface;
 
+/**
+ * HTTP client for Typesense cluster operations, aliases, documents, and search rules.
+ */
 class TypesenseClient
 {
+    /**
+     * @param Config $config
+     * @param LoggerInterface $logger
+     * @param Client|null $httpClient
+     */
     public function __construct(
         private Config $config,
-        private LoggerInterface $logger
+        private LoggerInterface $logger,
+        private ?Client $httpClient = null
     ) {
     }
 
+    /**
+     * Check whether the Typesense node reports healthy status.
+     *
+     * @return bool
+     */
     public function isHealthy(): bool
     {
         try {
@@ -26,6 +42,12 @@ class TypesenseClient
         }
     }
 
+    /**
+     * Check whether a collection or alias resolves in Typesense.
+     *
+     * @param string $collectionName
+     * @return bool
+     */
     public function collectionExists(string $collectionName): bool
     {
         try {
@@ -37,6 +59,8 @@ class TypesenseClient
     }
 
     /**
+     * Retrieve collection metadata and schema from Typesense.
+     *
      * @param string $collectionName
      * @return array<string, mixed>|null
      */
@@ -51,7 +75,10 @@ class TypesenseClient
     }
 
     /**
-     * @param array<string, mixed> $schema
+     * Create a new Typesense collection from a schema definition.
+     *
+     * @param array $schema
+     * @phpstan-param array<string, mixed> $schema
      * @return array<string, mixed>
      */
     public function createCollection(array $schema): array
@@ -65,6 +92,194 @@ class TypesenseClient
         return $response['data'];
     }
 
+    /**
+     * Retrieve a collection alias definition by name, or null when missing (HTTP 404).
+     *
+     * @param string $aliasName
+     * @return array<string, mixed>|null
+     * @throws TransientSyncException
+     */
+    public function getAlias(string $aliasName): ?array
+    {
+        $response = $this->request('GET', '/aliases/' . urlencode($aliasName));
+        if ($response['status'] === 200) {
+            return $response['data'];
+        }
+        if ($response['status'] === 404) {
+            return null;
+        }
+        if ($response['status'] >= 500 || $response['status'] === 429) {
+            throw new TransientSyncException(
+                __('Typesense alias lookup failed with transient HTTP status %1.', $response['status'])
+            );
+        }
+
+        throw new \RuntimeException(
+            sprintf(
+                'Failed to retrieve alias "%s" (HTTP %d): %s',
+                $aliasName,
+                $response['status'],
+                (string) json_encode($response['data'])
+            )
+        );
+    }
+
+    /**
+     * Create or atomically update a Typesense collection alias.
+     *
+     * @param string $aliasName
+     * @param string $collectionName
+     * @return array<string, mixed>
+     * @throws TransientSyncException
+     */
+    public function upsertAlias(string $aliasName, string $collectionName): array
+    {
+        $response = $this->request(
+            'PUT',
+            '/aliases/' . urlencode($aliasName),
+            ['collection_name' => $collectionName]
+        );
+        if ($response['status'] >= 500 || $response['status'] === 429) {
+            throw new TransientSyncException(
+                __('Typesense alias upsert failed with transient HTTP status %1.', $response['status'])
+            );
+        }
+        if ($response['status'] !== 200 && $response['status'] !== 201) {
+            throw new \RuntimeException(
+                sprintf(
+                    'Failed to upsert alias "%s" -> "%s" (HTTP %d): %s',
+                    $aliasName,
+                    $collectionName,
+                    $response['status'],
+                    (string) json_encode($response['data'])
+                )
+            );
+        }
+
+        return $response['data'];
+    }
+
+    /**
+     * List all configured collection aliases in Typesense.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function getAliases(): array
+    {
+        try {
+            $response = $this->request('GET', '/aliases');
+            if ($response['status'] !== 200) {
+                return [];
+            }
+
+            $aliases = $response['data']['aliases'] ?? [];
+            return is_array($aliases) ? array_values($aliases) : [];
+        } catch (\Throwable $e) {
+            $this->logger->warning('[MageCopilot_EdgeSync] Failed to list aliases: ' . $e->getMessage());
+            return [];
+        }
+    }
+
+    /**
+     * Delete a Typesense collection alias by name.
+     *
+     * @param string $aliasName
+     * @return bool
+     */
+    public function deleteAlias(string $aliasName): bool
+    {
+        try {
+            $response = $this->request('DELETE', '/aliases/' . urlencode($aliasName));
+            return $response['status'] === 200 || $response['status'] === 404;
+        } catch (\Throwable $e) {
+            $this->logger->warning('[MageCopilot_EdgeSync] Failed to delete alias: ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Resolve the underlying physical collection name for a logical alias or collection name.
+     *
+     * @param string $logicalName
+     * @return string
+     */
+    public function resolvePhysicalCollectionName(string $logicalName): string
+    {
+        try {
+            $alias = $this->getAlias($logicalName);
+            if ($alias !== null
+                && isset($alias['collection_name'])
+                && is_string($alias['collection_name'])
+                && $alias['collection_name'] !== ''
+            ) {
+                return $alias['collection_name'];
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(sprintf(
+                '[MageCopilot_EdgeSync] Failed to resolve alias "%s", falling back to logical name: %s',
+                $logicalName,
+                $e->getMessage()
+            ));
+        }
+
+        return $logicalName;
+    }
+
+    /**
+     * Copy per-collection synonyms and curation overrides from one physical collection to another.
+     *
+     * @param string $sourcePhysicalCollection
+     * @param string $targetPhysicalCollection
+     * @return array{synonyms: int, overrides: int}
+     */
+    public function copyCollectionRules(string $sourcePhysicalCollection, string $targetPhysicalCollection): array
+    {
+        if ($sourcePhysicalCollection === $targetPhysicalCollection) {
+            return ['synonyms' => 0, 'overrides' => 0];
+        }
+
+        $copiedSynonyms = 0;
+        foreach ($this->getSynonyms($sourcePhysicalCollection) as $synonym) {
+            if (!is_array($synonym)) {
+                continue;
+            }
+            $id = isset($synonym['id']) && is_string($synonym['id']) ? trim($synonym['id']) : '';
+            if ($id === '') {
+                continue;
+            }
+            $payload = $synonym;
+            unset($payload['id']);
+            $this->upsertSynonym($targetPhysicalCollection, $id, $payload);
+            $copiedSynonyms++;
+        }
+
+        $copiedOverrides = 0;
+        foreach ($this->getOverrides($sourcePhysicalCollection) as $override) {
+            if (!is_array($override)) {
+                continue;
+            }
+            $id = isset($override['id']) && is_string($override['id']) ? trim($override['id']) : '';
+            if ($id === '') {
+                continue;
+            }
+            $payload = $override;
+            unset($payload['id']);
+            $this->upsertOverride($targetPhysicalCollection, $id, $payload);
+            $copiedOverrides++;
+        }
+
+        return [
+            'synonyms' => $copiedSynonyms,
+            'overrides' => $copiedOverrides,
+        ];
+    }
+
+    /**
+     * Delete a physical collection from Typesense.
+     *
+     * @param string $collectionName
+     * @return bool
+     */
     public function deleteCollection(string $collectionName): bool
     {
         try {
@@ -80,7 +295,8 @@ class TypesenseClient
      * Upsert a batch of documents into Typesense using JSONL import endpoint.
      *
      * @param string $collectionName
-     * @param list<array<string, mixed>> $documents
+     * @param array $documents
+     * @phpstan-param list<array<string, mixed>> $documents
      * @param string $action
      * @return array{success: bool, success_count: int, failed_count: int, items: list<mixed>}
      */
@@ -96,7 +312,11 @@ class TypesenseClient
         }
         $jsonlBody = implode("\n", $lines);
 
-        $endpoint = sprintf('/collections/%s/documents/import?action=%s', urlencode($collectionName), urlencode($action));
+        $endpoint = sprintf(
+            '/collections/%s/documents/import?action=%s',
+            urlencode($collectionName),
+            urlencode($action)
+        );
         $response = $this->rawRequest('POST', $endpoint, $jsonlBody, 'text/plain');
 
         if ($response['status'] >= 500 || $response['status'] === 429) {
@@ -137,7 +357,8 @@ class TypesenseClient
      * Update specific documents by ID or in batch.
      *
      * @param string $collectionName
-     * @param list<array<string, mixed>> $documents
+     * @param array $documents
+     * @phpstan-param list<array<string, mixed>> $documents
      * @return array{success: bool, success_count: int, failed_count: int, items: list<mixed>}
      */
     public function updateDocuments(string $collectionName, array $documents): array
@@ -150,7 +371,8 @@ class TypesenseClient
      *
      * @param string $collectionName
      * @param string $id
-     * @param array<string, mixed> $document
+     * @param array $document
+     * @phpstan-param array<string, mixed> $document
      * @return array{success: bool, success_count: int, failed_count: int, items: list<mixed>}
      */
     public function updateDocument(string $collectionName, string $id, array $document): array
@@ -193,7 +415,11 @@ class TypesenseClient
     public function deleteDocumentsByFilter(string $collectionName, string $filterBy): int
     {
         try {
-            $endpoint = sprintf('/collections/%s/documents?filter_by=%s', urlencode($collectionName), urlencode($filterBy));
+            $endpoint = sprintf(
+                '/collections/%s/documents?filter_by=%s',
+                urlencode($collectionName),
+                urlencode($filterBy)
+            );
             $response = $this->request('DELETE', $endpoint);
             if ($response['status'] === 200 && isset($response['data']['num_deleted'])) {
                 return (int) $response['data']['num_deleted'];
@@ -214,7 +440,8 @@ class TypesenseClient
      * Search documents in Typesense.
      *
      * @param string $collectionName
-     * @param array<string, mixed> $queryParams
+     * @param array $queryParams
+     * @phpstan-param array<string, mixed> $queryParams
      * @return array<string, mixed>
      */
     public function search(string $collectionName, array $queryParams): array
@@ -253,7 +480,8 @@ class TypesenseClient
      *
      * @param string $collectionName
      * @param string $id
-     * @param array<string, mixed> $synonymData
+     * @param array $synonymData
+     * @phpstan-param array<string, mixed> $synonymData
      * @return array<string, mixed>
      */
     public function upsertSynonym(string $collectionName, string $id, array $synonymData): array
@@ -309,7 +537,8 @@ class TypesenseClient
      *
      * @param string $collectionName
      * @param string $id
-     * @param array<string, mixed> $overrideData
+     * @param array $overrideData
+     * @phpstan-param array<string, mixed> $overrideData
      * @return array<string, mixed>
      */
     public function upsertOverride(string $collectionName, string $id, array $overrideData): array
@@ -378,16 +607,20 @@ class TypesenseClient
         }
     }
 
-
     /**
+     * Execute a JSON HTTP request against Typesense.
+     *
      * @param string $method
      * @param string $path
-     * @param array<string, mixed>|null $jsonPayload
+     * @param array|null $jsonPayload
+     * @phpstan-param array<string, mixed>|null $jsonPayload
      * @return array{status: int, data: array<string, mixed>}
      */
-    private function request(string $method, string $path, ?array $jsonPayload = null): array
+    protected function request(string $method, string $path, ?array $jsonPayload = null): array
     {
-        $encoded = $jsonPayload !== null ? json_encode($jsonPayload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : null;
+        $encoded = $jsonPayload !== null
+            ? json_encode($jsonPayload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+            : null;
         $body = ($encoded !== false) ? $encoded : null;
         $raw = $this->rawRequest($method, $path, $body, 'application/json');
 
@@ -398,47 +631,108 @@ class TypesenseClient
     }
 
     /**
+     * Execute a raw HTTP request via persistent Guzzle client with automatic multi-node failover.
+     *
      * @param string $method
      * @param string $path
      * @param string|null $body
      * @param string $contentType
      * @return array{status: int, body: string}
+     * @throws TransientSyncException
      */
-    private function rawRequest(string $method, string $path, ?string $body, string $contentType): array
+    protected function rawRequest(string $method, string $path, ?string $body, string $contentType): array
     {
-        $url = $this->config->getHost() . $path;
+        $nodes = $this->config->getNodes();
+        if ($nodes === []) {
+            $nodes = [$this->config->getHost()];
+        }
+
         $apiKey = $this->config->getApiKey();
-
-        $ch = curl_init($url);
-        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-
-        $headers = [
-            'X-TYPESENSE-API-KEY: ' . $apiKey,
-            'Content-Type: ' . $contentType
+        $options = [
+            'headers' => [
+                'X-TYPESENSE-API-KEY' => $apiKey,
+                'Content-Type' => $contentType,
+            ],
+            'http_errors' => false,
+            'timeout' => 30.0,
+            'connect_timeout' => 5.0,
         ];
 
         if ($body !== null) {
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+            $options['body'] = $body;
         }
 
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+        $lastException = null;
+        $lastUrl = $nodes[0];
+        $lastServerErrorResponse = null;
 
-        $responseBody = curl_exec($ch);
-        $statusCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
+        foreach ($nodes as $index => $nodeBase) {
+            $url = rtrim($nodeBase, '/') . $path;
+            $lastUrl = $url;
 
-        if ($responseBody === false) {
-            throw new TransientSyncException(
-                __('Typesense HTTP request failed to %1: %2', $url, $error)
-            );
+            try {
+                $response = $this->getHttpClient()->request($method, $url, $options);
+                $status = $response->getStatusCode();
+                $resBody = (string) $response->getBody();
+
+                if ($status >= 500 || $status === 429) {
+                    $lastServerErrorResponse = ['status' => $status, 'body' => $resBody];
+                    if ($index < count($nodes) - 1) {
+                        $this->logger->warning(sprintf(
+                            '[MageCopilot_EdgeSync] Typesense node %s returned HTTP %d; failing over to next node.',
+                            $nodeBase,
+                            $status
+                        ));
+                    }
+                    continue;
+                }
+
+                return [
+                    'status' => $status,
+                    'body' => $resBody,
+                ];
+            } catch (GuzzleException $e) {
+                $lastException = $e;
+                if ($index < count($nodes) - 1) {
+                    $this->logger->warning(sprintf(
+                        '[MageCopilot_EdgeSync] Typesense node %s failed (%s); failing over to next node.',
+                        $nodeBase,
+                        $e->getMessage()
+                    ));
+                }
+            }
         }
 
-        return [
-            'status' => (int) $statusCode,
-            'body' => (string) $responseBody
-        ];
+        if ($lastServerErrorResponse !== null) {
+            return $lastServerErrorResponse;
+        }
+
+        $message = $lastException !== null ? $lastException->getMessage() : 'No Typesense nodes reachable';
+        $cause = $lastException instanceof \Exception
+            ? $lastException
+            : new \RuntimeException($message);
+
+        throw new TransientSyncException(
+            __('Typesense HTTP request failed to %1: %2', $lastUrl, $message),
+            $cause
+        );
+    }
+
+    /**
+     * Return or lazily initialize the reusable Guzzle HTTP client.
+     *
+     * @return Client
+     */
+    private function getHttpClient(): Client
+    {
+        if ($this->httpClient === null) {
+            $this->httpClient = new Client([
+                'http_errors' => false,
+                'timeout' => 30.0,
+                'connect_timeout' => 5.0,
+            ]);
+        }
+
+        return $this->httpClient;
     }
 }

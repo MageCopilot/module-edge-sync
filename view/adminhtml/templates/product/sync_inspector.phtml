@@ -9,6 +9,19 @@ if (!$productId) {
 }
 $syncUrl = $block->getSurgicalSyncUrl();
 $previewUrl = $block->getGeneratePreviewTokenUrl();
+$pipeline = $block->getPipelineTelemetry();
+$slaStatus = (string) ($pipeline['sla_status'] ?? 'unavailable');
+$slaPillClass = match ($slaStatus) {
+    'healthy' => 'mc-status-hit',
+    'degraded' => 'mc-status-err',
+    default => 'mc-status-miss',
+};
+$slaLabel = match ($slaStatus) {
+    'healthy' => __('Healthy'),
+    'lag_warning' => __('Lag Warning'),
+    'degraded' => __('Degraded'),
+    default => __('Unavailable'),
+};
 ?>
 <div id="magecopilot-sync-inspector" class="mc-sync-container" data-product-id="<?= (int) $productId ?>" data-sync-url="<?= $escaper->escapeUrl($syncUrl) ?>" data-preview-url="<?= $escaper->escapeUrl($previewUrl) ?>">
     <style>
@@ -121,6 +134,35 @@ $previewUrl = $block->getGeneratePreviewTokenUrl();
             background: rgba(245, 158, 11, 0.15);
             color: #f59e0b;
             border: 1px solid rgba(245, 158, 11, 0.3);
+        }
+        .mc-status-err {
+            background: rgba(239, 68, 68, 0.18);
+            color: #f87171;
+            border: 1px solid rgba(239, 68, 68, 0.35);
+        }
+        .mc-pipeline-bar {
+            background: rgba(255, 255, 255, 0.03);
+            border: 1px solid rgba(255, 255, 255, 0.06);
+            border-radius: 8px;
+            padding: 12px 16px;
+            margin-bottom: 16px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 14px;
+        }
+        .mc-pipeline-items {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 20px;
+            font-size: 12px;
+        }
+        .mc-pipeline-item {
+            display: flex;
+            align-items: center;
+            gap: 6px;
         }
         .mc-actions-bar {
             display: flex;
@@ -310,6 +352,37 @@ $previewUrl = $block->getGeneratePreviewTokenUrl();
         </div>
     </div>
 
+    <div class="mc-pipeline-bar">
+        <div class="mc-tier-title" style="margin-bottom: 0; gap: 10px;">
+            <span><?= $escaper->escapeHtml(__('4. CDC Queue & Pipeline SLA')) ?></span>
+            <span id="mc-pipe-sla-pill" class="mc-status-pill <?= $escaper->escapeHtmlAttr($slaPillClass) ?>">
+                <?= $escaper->escapeHtml($slaLabel) ?>
+            </span>
+        </div>
+        <div class="mc-pipeline-items">
+            <div class="mc-pipeline-item">
+                <span class="mc-metric-label"><?= $escaper->escapeHtml(__('Queue Depth:')) ?></span>
+                <span id="mc-pipe-depth" class="mc-metric-val"><?= (int) ($pipeline['queue_depth'] ?? 0) ?></span>
+            </div>
+            <div class="mc-pipeline-item">
+                <span class="mc-metric-label"><?= $escaper->escapeHtml(__('Oldest Message Age:')) ?></span>
+                <span id="mc-pipe-age" class="mc-metric-val"><?= (int) ($pipeline['oldest_message_age_ms'] ?? 0) ?> ms</span>
+            </div>
+            <div class="mc-pipeline-item">
+                <span class="mc-metric-label"><?= $escaper->escapeHtml(__('DLQ Depth:')) ?></span>
+                <span id="mc-pipe-dlq" class="mc-metric-val"><?= (int) ($pipeline['dlq_depth'] ?? 0) ?></span>
+            </div>
+            <div class="mc-pipeline-item">
+                <span class="mc-metric-label"><?= $escaper->escapeHtml(__('Consumers:')) ?></span>
+                <span id="mc-pipe-consumers" class="mc-metric-val"><?= $escaper->escapeHtml(__(
+                    'Product: %1 | Stock: %2',
+                    (int) ($pipeline['product_consumers'] ?? 0),
+                    (int) ($pipeline['stock_consumers'] ?? 0)
+                )) ?></span>
+            </div>
+        </div>
+    </div>
+
     <div id="mc-sync-toast" class="mc-toast"></div>
 </div>
 
@@ -335,6 +408,11 @@ require(['jquery'], function($) {
     var textSyncError = '<?= $escaper->escapeJs(__('Communication error with SurgicalSync: ')) ?>';
     var textPreviewFail = '<?= $escaper->escapeJs(__('Could not generate opaque preview token')) ?>';
     var textPreviewError = '<?= $escaper->escapeJs(__('Error invoking GeneratePreviewToken')) ?>';
+    var textSlaHealthy = '<?= $escaper->escapeJs(__('Healthy')) ?>';
+    var textSlaWarning = '<?= $escaper->escapeJs(__('Lag Warning')) ?>';
+    var textSlaDegraded = '<?= $escaper->escapeJs(__('Degraded')) ?>';
+    var textSlaUnavailable = '<?= $escaper->escapeJs(__('Unavailable')) ?>';
+    var textConsumersFormat = '<?= $escaper->escapeJs(__('Product: %1 | Stock: %2')) ?>';
 
     function showToast(msg, isSuccess) {
         var toast = $('#mc-sync-toast');
@@ -383,6 +461,31 @@ require(['jquery'], function($) {
             } else {
                 $('#mc-cf-status-pill').removeClass('mc-status-hit').addClass('mc-status-miss').text(data.cloudflare.status);
             }
+        }
+
+        // CDC Pipeline SLA Telemetry
+        if (data.pipeline_telemetry) {
+            var p = data.pipeline_telemetry;
+            var status = p.sla_status || 'unavailable';
+            var pill = $('#mc-pipe-sla-pill');
+            pill.removeClass('mc-status-hit mc-status-miss mc-status-err');
+            if (status === 'healthy') {
+                pill.addClass('mc-status-hit').text(textSlaHealthy);
+            } else if (status === 'degraded') {
+                pill.addClass('mc-status-err').text(textSlaDegraded);
+            } else if (status === 'lag_warning') {
+                pill.addClass('mc-status-miss').text(textSlaWarning);
+            } else {
+                pill.addClass('mc-status-miss').text(textSlaUnavailable);
+            }
+            $('#mc-pipe-depth').text(Number(p.queue_depth || 0));
+            $('#mc-pipe-age').text(Number(p.oldest_message_age_ms || 0) + ' ms');
+            $('#mc-pipe-dlq').text(Number(p.dlq_depth || 0));
+            $('#mc-pipe-consumers').text(
+                textConsumersFormat
+                    .replace('%1', String(Number(p.product_consumers || 0)))
+                    .replace('%2', String(Number(p.stock_consumers || 0)))
+            );
         }
     }
 

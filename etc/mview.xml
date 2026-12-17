@@ -1,5 +1,12 @@
 <?xml version="1.0"?>
 <config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:framework:Mview/etc/mview.xsd">
+    <!--
+        Note on inventory_source_item: Magento's mview.xsd requires an integer product entity_column,
+        while inventory_source_item is keyed by source_item_id and sku (no entity_id/product_id column).
+        SQL/ERP mutations on inventory_source_item and inventory_reservation are captured by
+        MviewChangelogDispatcher via Magento's inventory_cl (source_item_id -> sku -> entity_id)
+        and the inventory_reservation.reservation_id watermark bridge.
+    -->
     <view id="typesense_products" class="MageCopilot\EdgeSync\Model\Indexer\ProductIndexer" group="indexer">
         <subscriptions>
             <table name="catalog_product_entity" entity_column="entity_id" />

@@ -26,6 +26,14 @@
                     </depends>
                 </field>
 
+                <field id="typesense_nodes" translate="label comment" type="text" sortOrder="22" showInDefault="1" showInWebsite="1" showInStore="1">
+                    <label>Typesense HA Nodes (Optional)</label>
+                    <comment>Comma-separated HA cluster URLs (e.g. https://ts1.example.com,https://ts2.example.com,https://ts3.example.com) for automatic failover. Falls back to Typesense Host URL when empty.</comment>
+                    <depends>
+                        <field id="enabled">1</field>
+                    </depends>
+                </field>
+
                 <field id="endpoint_mode" translate="label" type="text" sortOrder="25" showInDefault="1" showInWebsite="1" showInStore="1">
                     <label>Endpoint Mode</label>
                     <frontend_model>MageCopilot\EdgeSync\Block\Adminhtml\System\Config\EndpointMode</frontend_model>
@@ -100,6 +108,37 @@
                     <depends>
                         <field id="enabled">1</field>
                     </depends>
+                </field>
+            </group>
+
+            <group id="mview" translate="label" type="text" sortOrder="30" showInDefault="1" showInWebsite="0" showInStore="0">
+                <label>Durable Mview CDC Safety-Net</label>
+
+                <field id="safety_net_enabled" translate="label comment" type="select" sortOrder="10" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Enable Mview Changelog Safety-Net</label>
+                    <source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
+                    <comment>Capture direct SQL and ERP mutations every 60s via MySQL changelog tables.</comment>
+                </field>
+
+                <field id="dispatch_limit" translate="label comment" type="text" sortOrder="20" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Max IDs Per Cron Run</label>
+                    <comment>Maximum changelog records read per minute. Default: 500.</comment>
+                    <depends>
+                        <field id="safety_net_enabled">1</field>
+                    </depends>
+                </field>
+
+                <field id="chunk_size" translate="label comment" type="text" sortOrder="30" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>AMQP Message Chunk Size</label>
+                    <comment>Maximum product IDs per RabbitMQ delta message. Default: 100.</comment>
+                    <depends>
+                        <field id="safety_net_enabled">1</field>
+                    </depends>
+                </field>
+
+                <field id="massive_batch_threshold" translate="label comment" type="text" sortOrder="40" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Massive Batch Fallback Threshold</label>
+                    <comment>Above this product count, failed AMQP dispatches defer to staggered Mview changelog instead of synchronous sync. Default: 5000.</comment>
                 </field>
             </group>
         </section>

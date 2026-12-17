@@ -12,10 +12,13 @@ use MageCopilot\EdgeSync\Model\Config;
 use MageCopilot\EdgeSync\Service\FailureRecorder;
 use MageCopilot\EdgeSync\Service\IndexerService;
 use MageCopilot\EdgeSync\Service\RelationResolver;
+use Magento\Framework\App\CacheInterface;
 use Magento\InventorySalesApi\Api\Data\SalesChannelInterface;
 use Magento\InventorySalesApi\Api\GetProductSalableQtyInterface;
 use Magento\InventorySalesApi\Api\IsProductSalableInterface;
 use Magento\InventorySalesApi\Api\StockResolverInterface;
+use Magento\Store\Api\Data\StoreInterface;
+use Magento\Store\Model\StoreManagerInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -25,6 +28,10 @@ class Consumer
 {
     public const TOPIC_STOCK_UPDATE = 'magecopilot.inventory.stock_update';
     public const TOPIC_PRODUCT_SYNC = 'magecopilot.edgesync.product';
+    public const CACHE_LAST_PROCESSED_MS_PRODUCT = 'magecopilot_edgesync_last_processed_ms_product';
+    public const CACHE_LAST_PROCESSED_MS_STOCK = 'magecopilot_edgesync_last_processed_ms_stock';
+    public const CACHE_LAST_CDC_LATENCY_MS_PRODUCT = 'magecopilot_edgesync_last_cdc_latency_ms_product';
+    public const CACHE_LAST_CDC_LATENCY_MS_STOCK = 'magecopilot_edgesync_last_cdc_latency_ms_stock';
 
     public function __construct(
         private readonly TypesenseClient $typesenseClient,
@@ -37,7 +44,9 @@ class Consumer
         private readonly ?GetProductSalableQtyInterface $salableQty,
         private readonly LoggerInterface $logger,
         private readonly ?IndexerService $indexerService = null,
-        private readonly ?StockResolverInterface $stockResolver = null
+        private readonly ?StockResolverInterface $stockResolver = null,
+        private readonly ?StoreManagerInterface $storeManager = null,
+        private readonly ?CacheInterface $cache = null
     ) {
     }
 
@@ -143,7 +152,11 @@ class Consumer
         $skuMap = $this->relationResolver->resolveIds($skus);
         $lowerSkuMap = $this->buildLowercaseSkuMap($skuMap);
 
-        $updatedAtMs = (int) round(microtime(true) * 1000);
+        $eventTimestampMs = $this->extractEventTimestampMs($payload);
+        $nowMs = (int) round(microtime(true) * 1000);
+        $updatedAtMs = ($eventTimestampMs !== null && $eventTimestampMs <= ($nowMs + 5000))
+            ? max($nowMs, $eventTimestampMs)
+            : $nowMs;
         $collectionName = $this->config->getCollectionName();
         $documentsToUpdate = [];
         $resolvedIds = [];
@@ -208,6 +221,8 @@ class Consumer
             }
         }
 
+        $this->propagateStockToStorePartitions($collectionName, $documentsToUpdate);
+
         $parentIds = $this->relationResolver->resolveParentIds($resolvedIds);
         if ($parentIds !== []) {
             if ($this->indexerService === null) {
@@ -227,9 +242,12 @@ class Consumer
             }
 
             try {
+                $nowMs = (int) round(microtime(true) * 1000);
                 $this->publisher->publishProductSync([
-                    'parent_ids' => $parentIds,
+                    'updated_at_ms' => $nowMs,
+                    'timestamp' => (int) floor($nowMs / 1000),
                     'reason' => 'child_stock_change',
+                    'parent_ids' => $parentIds,
                 ]);
             } catch (\Throwable $e) {
                 $cause = $e instanceof \Exception ? $e : new \RuntimeException($e->getMessage(), 0, $e);
@@ -240,12 +258,19 @@ class Consumer
             }
         }
 
+        $processedAtMs = (int) round(microtime(true) * 1000);
+        $cdcLatencyMs = $eventTimestampMs !== null ? max(0, $processedAtMs - $eventTimestampMs) : null;
+        $this->recordQueueProgress('stock', $processedAtMs, $cdcLatencyMs);
+
         $this->logger->info(sprintf(
-            '[MageCopilot_EdgeSync] Stock batch processed (skus=%d, updated=%d, failed=%d, parent_ids=%d)',
+            '[MageCopilot_EdgeSync] Stock batch processed '
+            . '(skus=%d, updated=%d, failed=%d, parent_ids=%d, event_ts_ms=%s, cdc_latency_ms=%s)',
             count($skus),
             $res['success_count'],
             $res['failed_count'],
-            count($parentIds)
+            count($parentIds),
+            $eventTimestampMs !== null ? (string) $eventTimestampMs : 'n/a',
+            $cdcLatencyMs !== null ? (string) $cdcLatencyMs : 'n/a'
         ));
     }
 
@@ -265,6 +290,8 @@ class Consumer
                 $rawMessage
             );
         }
+
+        $eventTimestampMs = $this->extractEventTimestampMs($payload);
 
         $ids = [];
         foreach (['ids', 'parent_ids'] as $key) {
@@ -367,12 +394,19 @@ class Consumer
             }
         }
 
+        $processedAtMs = (int) round(microtime(true) * 1000);
+        $cdcLatencyMs = $eventTimestampMs !== null ? max(0, $processedAtMs - $eventTimestampMs) : null;
+        $this->recordQueueProgress('product', $processedAtMs, $cdcLatencyMs);
+
         $this->logger->info(sprintf(
-            '[MageCopilot_EdgeSync] Product delta batch processed (ids=%d, indexed=%d, deleted=%d, failed=%d)',
+            '[MageCopilot_EdgeSync] Product delta batch processed '
+            . '(ids=%d, indexed=%d, deleted=%d, failed=%d, event_ts_ms=%s, cdc_latency_ms=%s)',
             count($ids),
             $res['indexed'],
             $res['deleted'],
-            $res['failed']
+            $res['failed'],
+            $eventTimestampMs !== null ? (string) $eventTimestampMs : 'n/a',
+            $cdcLatencyMs !== null ? (string) $cdcLatencyMs : 'n/a'
         ));
     }
 
@@ -532,5 +566,114 @@ class Consumer
             __($detail),
             PoisonMessageException::CODE_MALFORMED_PAYLOAD
         );
+    }
+
+    /**
+     * Propagate live stock updates to partitioned per-store Typesense collections.
+     *
+     * @param string $primaryCollection
+     * @param array $documentsToUpdate
+     * @phpstan-param list<array<string, mixed>> $documentsToUpdate
+     * @return void
+     */
+    private function propagateStockToStorePartitions(string $primaryCollection, array $documentsToUpdate): void
+    {
+        if ($this->storeManager === null || $documentsToUpdate === []) {
+            return;
+        }
+
+        try {
+            $storeCodes = array_map(
+                static fn(StoreInterface $store): string => (string) $store->getCode(),
+                $this->storeManager->getStores(false)
+            );
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                '[MageCopilot_EdgeSync] Unable to resolve store partitions for stock sync: ' . $e->getMessage()
+            );
+            return;
+        }
+
+        if (!in_array('default', $storeCodes, true)) {
+            $storeCodes[] = 'default';
+        }
+
+        foreach (array_values(array_unique($storeCodes)) as $storeCode) {
+            if ($storeCode === '') {
+                continue;
+            }
+            $storeCollection = 'products_' . $storeCode;
+            if ($storeCollection === $primaryCollection) {
+                continue;
+            }
+
+            try {
+                $this->typesenseClient->updateDocuments($storeCollection, $documentsToUpdate);
+            } catch (\Throwable $e) {
+                $this->logger->warning(sprintf(
+                    '[MageCopilot_EdgeSync] Failed propagating stock delta to store collection "%s": %s',
+                    $storeCollection,
+                    $e->getMessage()
+                ));
+            }
+        }
+    }
+
+    /**
+     * Extract a reasonable millisecond event timestamp from an incoming AMQP payload.
+     *
+     * @param array<string, mixed> $payload
+     * @return int|null
+     */
+    private function extractEventTimestampMs(array $payload): ?int
+    {
+        if (isset($payload['updated_at_ms']) && is_numeric($payload['updated_at_ms'])) {
+            $ms = (int) round((float) $payload['updated_at_ms']);
+            if ($ms >= 1_000_000_000_000) {
+                return $ms;
+            }
+        }
+
+        if (isset($payload['timestamp']) && is_numeric($payload['timestamp'])) {
+            $sec = (float) $payload['timestamp'];
+            if ($sec >= 1_000_000_000) {
+                return (int) round($sec * 1000);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Persist last processed timestamp and CDC latency in cache for QueueSupervisor SLA checks.
+     *
+     * @param string $queueType
+     * @param int $processedAtMs
+     * @param int|null $cdcLatencyMs
+     * @return void
+     */
+    private function recordQueueProgress(string $queueType, int $processedAtMs, ?int $cdcLatencyMs): void
+    {
+        if ($this->cache === null) {
+            return;
+        }
+
+        $processedKey = $queueType === 'stock'
+            ? self::CACHE_LAST_PROCESSED_MS_STOCK
+            : self::CACHE_LAST_PROCESSED_MS_PRODUCT;
+        $latencyKey = $queueType === 'stock'
+            ? self::CACHE_LAST_CDC_LATENCY_MS_STOCK
+            : self::CACHE_LAST_CDC_LATENCY_MS_PRODUCT;
+
+        try {
+            $this->cache->save((string) $processedAtMs, $processedKey, [], 86400);
+            if ($cdcLatencyMs !== null) {
+                $this->cache->save((string) $cdcLatencyMs, $latencyKey, [], 86400);
+            }
+        } catch (\Throwable $e) {
+            $this->logger->debug(
+                '[MageCopilot_EdgeSync] Failed recording queue progress metric: ' . $e->getMessage()
+            );
+        }
     }
 }

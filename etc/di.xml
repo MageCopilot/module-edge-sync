@@ -2,12 +2,36 @@
 <config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:framework:ObjectManager/etc/config.xsd">
     <preference for="MageCopilot\EdgeSync\Api\TransientBufferInterface"
                 type="MageCopilot\EdgeSync\Service\NullTransientBuffer"/>
+    <preference for="MageCopilot\EdgeSync\Api\PipelineTelemetryProviderInterface"
+                type="MageCopilot\EdgeSync\Service\NullPipelineTelemetryProvider"/>
 
     <type name="MageCopilot\EdgeSync\Model\Queue\Consumer">
         <arguments>
             <argument name="indexerService" xsi:type="object">MageCopilot\EdgeSync\Service\IndexerService</argument>
             <argument name="stockResolver" xsi:type="object">Magento\InventorySalesApi\Api\StockResolverInterface</argument>
             <argument name="transientBuffer" xsi:type="object">MageCopilot\EdgeSync\Api\TransientBufferInterface</argument>
+            <argument name="storeManager" xsi:type="object">Magento\Store\Model\StoreManagerInterface</argument>
+            <argument name="cache" xsi:type="object">Magento\Framework\App\CacheInterface</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Service\IndexerService">
+        <arguments>
+            <argument name="resourceConnection" xsi:type="object">Magento\Framework\App\ResourceConnection</argument>
+            <argument name="lockManager" xsi:type="object">Magento\Framework\Lock\LockManagerInterface</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Service\ProductDataMapper">
+        <arguments>
+            <argument name="resourceConnection" xsi:type="object">Magento\Framework\App\ResourceConnection</argument>
+            <argument name="embeddingService" xsi:type="object">MageCopilot\EdgeSync\Service\EmbeddingService</argument>
+            <argument name="config" xsi:type="object">MageCopilot\EdgeSync\Model\Config</argument>
+            <argument name="currencyRateResolver" xsi:type="object">MageCopilot\EdgeSync\Service\CurrencyRateResolver</argument>
+            <argument name="catalogRulePriceResolver" xsi:type="object">MageCopilot\EdgeSync\Service\CatalogRulePriceResolver</argument>
+            <argument name="groupRepository" xsi:type="object">Magento\Customer\Api\GroupRepositoryInterface</argument>
+            <argument name="searchCriteriaBuilder" xsi:type="object">Magento\Framework\Api\SearchCriteriaBuilder</argument>
+            <argument name="stockResolver" xsi:type="object">Magento\InventorySalesApi\Api\StockResolverInterface</argument>
         </arguments>
     </type>
 
@@ -19,7 +43,23 @@
                 <item name="magecopilot_test_stock_sync" xsi:type="object">MageCopilot\EdgeSync\Console\Command\TestStockSyncCommand</item>
                 <item name="magecopilot_sku_charset_report" xsi:type="object">MageCopilot\EdgeSync\Console\Command\SkuCharsetReportCommand</item>
                 <item name="magecopilot_edgesync_feed_export" xsi:type="object">MageCopilot\EdgeSync\Console\Command\ExportFeedCommand</item>
+                <item name="magecopilot_typesense_mview_ensure" xsi:type="object">MageCopilot\EdgeSync\Console\Command\MviewEnsureCommand</item>
             </argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Model\Indexer\ProductIndexer">
+        <arguments>
+            <argument name="publisher" xsi:type="object">Magento\Framework\MessageQueue\PublisherInterface</argument>
+            <argument name="transientBuffer" xsi:type="object">MageCopilot\EdgeSync\Api\TransientBufferInterface</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Cron\MviewChangelogDispatcher">
+        <arguments>
+            <argument name="publisher" xsi:type="object">Magento\Framework\MessageQueue\PublisherInterface</argument>
+            <argument name="transientBuffer" xsi:type="object">MageCopilot\EdgeSync\Api\TransientBufferInterface</argument>
+            <argument name="deltaDispatcher" xsi:type="object">MageCopilot\EdgeSync\Service\ProductDeltaDispatcher</argument>
         </arguments>
     </type>
 
@@ -48,6 +88,47 @@
     <type name="MageCopilot\EdgeSync\Observer\ProductSaveCommitAfterObserver">
         <arguments>
             <argument name="publisher" xsi:type="object">Magento\Framework\MessageQueue\PublisherInterface</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Service\ProductDeltaDispatcher">
+        <arguments>
+            <argument name="publisher" xsi:type="object">Magento\Framework\MessageQueue\PublisherInterface</argument>
+            <argument name="indexerService" xsi:type="object">MageCopilot\EdgeSync\Service\IndexerService</argument>
+            <argument name="transientBuffer" xsi:type="object">MageCopilot\EdgeSync\Api\TransientBufferInterface</argument>
+            <argument name="resourceConnection" xsi:type="object">Magento\Framework\App\ResourceConnection</argument>
+            <argument name="mviewSubscriptionManager" xsi:type="object">MageCopilot\EdgeSync\Service\MviewSubscriptionManager</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Cron\PriceWindowCheck">
+        <arguments>
+            <argument name="publisher" xsi:type="object">Magento\Framework\MessageQueue\PublisherInterface</argument>
+            <argument name="indexerService" xsi:type="object">MageCopilot\EdgeSync\Service\IndexerService</argument>
+            <argument name="resourceConnection" xsi:type="object">Magento\Framework\App\ResourceConnection</argument>
+            <argument name="config" xsi:type="object">MageCopilot\EdgeSync\Model\Config</argument>
+            <argument name="deltaDispatcher" xsi:type="object">MageCopilot\EdgeSync\Service\ProductDeltaDispatcher</argument>
+            <argument name="storeManager" xsi:type="object">Magento\Store\Model\StoreManagerInterface</argument>
+            <argument name="flagManager" xsi:type="object">Magento\Framework\FlagManager</argument>
+        </arguments>
+    </type>
+
+    <!-- Plugin to capture Catalog Price Rule reindex executions (full, partial, single) -->
+    <type name="Magento\CatalogRule\Model\Indexer\IndexBuilder">
+        <plugin name="magecopilot_catalog_rule_apply_sync_plugin"
+                type="MageCopilot\EdgeSync\Plugin\CatalogRuleApplyPlugin"
+                sortOrder="100"/>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Block\Adminhtml\Product\SyncInspector">
+        <arguments>
+            <argument name="telemetryProvider" xsi:type="object">MageCopilot\EdgeSync\Api\PipelineTelemetryProviderInterface</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Controller\Adminhtml\Product\SurgicalSync">
+        <arguments>
+            <argument name="telemetryProvider" xsi:type="object">MageCopilot\EdgeSync\Api\PipelineTelemetryProviderInterface</argument>
         </arguments>
     </type>
 </config>

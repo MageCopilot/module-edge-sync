@@ -82,4 +82,12 @@ class CatalogRulePriceResolver
             return $this->priceCache[$cacheKey] = null;
         }
     }
+
+    /**
+     * Reset in-memory rule price cache between independent delta batches in long-running consumers.
+     */
+    public function clearCache(): void
+    {
+        $this->priceCache = [];
+    }
 }

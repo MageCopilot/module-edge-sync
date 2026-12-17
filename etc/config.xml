@@ -9,6 +9,12 @@
                 <collection_name>products</collection_name>
                 <batch_size>250</batch_size>
             </general>
+            <mview>
+                <safety_net_enabled>1</safety_net_enabled>
+                <dispatch_limit>500</dispatch_limit>
+                <chunk_size>100</chunk_size>
+                <massive_batch_threshold>5000</massive_batch_threshold>
+            </mview>
         </magecopilot_edgesync>
     </default>
 </config>

@@ -1,0 +1,84 @@
+# MageCopilot Enterprise HA Typesense 30.2 Cluster (3-Node Raft Quorum)
+# Production deployment template: copy nodes.example -> /etc/typesense/nodes with real private IPs.
+# Note: This file runs 3 nodes together for local/staging topology testing; for true production HA,
+# deploy one Typesense container/service per isolated VPS/AZ pointing to the shared 3-node peering list.
+services:
+  typesense-node1:
+    image: typesense/typesense:30.2
+    container_name: magecopilot-typesense-1
+    restart: unless-stopped
+    ports:
+      - "8108:8108"
+      - "8107:8107"
+    environment:
+      TYPESENSE_DATA_DIR: /data
+      TYPESENSE_API_KEY: ${TYPESENSE_API_KEY:?TYPESENSE_API_KEY is required}
+      TYPESENSE_NODES: /etc/typesense/nodes
+      TYPESENSE_PEERING_ADDRESS: ${NODE1_PRIVATE_IP:-10.0.1.11}
+      TYPESENSE_PEERING_PORT: "8107"
+      TYPESENSE_API_PORT: "8108"
+      TYPESENSE_ENABLE_CORS: "true"
+    volumes:
+      - typesense_node1_data:/data
+      - ./nodes.example:/etc/typesense/nodes:ro
+      - ${TYPESENSE_BACKUP_DIR:-/var/backups/typesense}:/var/backups/typesense
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8108/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  typesense-node2:
+    image: typesense/typesense:30.2
+    container_name: magecopilot-typesense-2
+    restart: unless-stopped
+    ports:
+      - "8208:8108"
+      - "8207:8107"
+    environment:
+      TYPESENSE_DATA_DIR: /data
+      TYPESENSE_API_KEY: ${TYPESENSE_API_KEY:?TYPESENSE_API_KEY is required}
+      TYPESENSE_NODES: /etc/typesense/nodes
+      TYPESENSE_PEERING_ADDRESS: ${NODE2_PRIVATE_IP:-10.0.1.12}
+      TYPESENSE_PEERING_PORT: "8107"
+      TYPESENSE_API_PORT: "8108"
+      TYPESENSE_ENABLE_CORS: "true"
+    volumes:
+      - typesense_node2_data:/data
+      - ./nodes.example:/etc/typesense/nodes:ro
+      - ${TYPESENSE_BACKUP_DIR:-/var/backups/typesense}:/var/backups/typesense
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8108/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  typesense-node3:
+    image: typesense/typesense:30.2
+    container_name: magecopilot-typesense-3
+    restart: unless-stopped
+    ports:
+      - "8308:8108"
+      - "8307:8107"
+    environment:
+      TYPESENSE_DATA_DIR: /data
+      TYPESENSE_API_KEY: ${TYPESENSE_API_KEY:?TYPESENSE_API_KEY is required}
+      TYPESENSE_NODES: /etc/typesense/nodes
+      TYPESENSE_PEERING_ADDRESS: ${NODE3_PRIVATE_IP:-10.0.1.13}
+      TYPESENSE_PEERING_PORT: "8107"
+      TYPESENSE_API_PORT: "8108"
+      TYPESENSE_ENABLE_CORS: "true"
+    volumes:
+      - typesense_node3_data:/data
+      - ./nodes.example:/etc/typesense/nodes:ro
+      - ${TYPESENSE_BACKUP_DIR:-/var/backups/typesense}:/var/backups/typesense
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8108/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  typesense_node1_data:
+  typesense_node2_data:
+  typesense_node3_data:

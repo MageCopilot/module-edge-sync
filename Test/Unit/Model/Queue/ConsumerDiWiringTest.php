@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace MageCopilot\EdgeSync\Test\Unit\Model\Queue;
 
+use MageCopilot\EdgeSync\Api\PipelineTelemetryProviderInterface;
 use MageCopilot\EdgeSync\Api\TransientBufferInterface;
 use MageCopilot\EdgeSync\Model\Queue\Consumer;
 use MageCopilot\EdgeSync\Service\IndexerService;
+use Magento\Framework\App\CacheInterface;
 use Magento\InventorySalesApi\Api\StockResolverInterface;
+use Magento\Store\Model\StoreManagerInterface;
 use PHPUnit\Framework\TestCase;
 
 class ConsumerDiWiringTest extends TestCase
@@ -33,6 +36,8 @@ class ConsumerDiWiringTest extends TestCase
         $this->assertSame(IndexerService::class, $arguments['indexerService'] ?? null);
         $this->assertSame(StockResolverInterface::class, $arguments['stockResolver'] ?? null);
         $this->assertSame(TransientBufferInterface::class, $arguments['transientBuffer'] ?? null);
+        $this->assertSame(StoreManagerInterface::class, $arguments['storeManager'] ?? null);
+        $this->assertSame(CacheInterface::class, $arguments['cache'] ?? null);
     }
 
     public function testTransientBufferPreferenceExistsInEdgeSyncAndCore(): void
@@ -66,6 +71,31 @@ class ConsumerDiWiringTest extends TestCase
             $this->assertTrue(
                 $foundOverride,
                 'RevenueGuard or Core di.xml must override TransientBufferInterface preference when installed'
+            );
+        }
+    }
+
+    public function testPipelineTelemetryProviderPreferenceExistsInEdgeSyncAndRevenueGuard(): void
+    {
+        $edgeSyncDi = dirname(__DIR__, 4) . '/etc/di.xml';
+        $xml = simplexml_load_file($edgeSyncDi);
+        $this->assertNotFalse($xml);
+
+        $prefs = $xml->xpath(
+            sprintf('/config/preference[@for="%s"]', PipelineTelemetryProviderInterface::class)
+        );
+        $this->assertNotEmpty($prefs, 'EdgeSync di.xml must declare default PipelineTelemetryProviderInterface preference');
+
+        $revenueGuardDi = dirname(__DIR__, 5) . '/RevenueGuard/etc/di.xml';
+        if (file_exists($revenueGuardDi)) {
+            $rgXml = simplexml_load_file($revenueGuardDi);
+            $this->assertNotFalse($rgXml);
+            $rgPrefs = $rgXml->xpath(
+                sprintf('/config/preference[@for="%s"]', PipelineTelemetryProviderInterface::class)
+            );
+            $this->assertNotEmpty(
+                $rgPrefs,
+                'RevenueGuard di.xml must override PipelineTelemetryProviderInterface preference when installed'
             );
         }
     }

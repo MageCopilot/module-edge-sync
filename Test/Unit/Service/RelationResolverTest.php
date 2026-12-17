@@ -9,22 +9,23 @@ use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\DB\Select;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 
 class RelationResolverTest extends TestCase
 {
-    private ResourceConnection&MockObject $resourceMock;
+    private ResourceConnection&Stub $resourceStub;
     private AdapterInterface&MockObject $connectionMock;
     private RelationResolver $resolver;
 
     protected function setUp(): void
     {
-        $this->resourceMock = $this->createMock(ResourceConnection::class);
+        $this->resourceStub = $this->createStub(ResourceConnection::class);
         $this->connectionMock = $this->createMock(AdapterInterface::class);
-        $this->resourceMock->method('getConnection')->willReturn($this->connectionMock);
-        $this->resourceMock->method('getTableName')->willReturnArgument(0);
+        $this->resourceStub->method('getConnection')->willReturn($this->connectionMock);
+        $this->resourceStub->method('getTableName')->willReturnArgument(0);
 
-        $this->resolver = new RelationResolver($this->resourceMock);
+        $this->resolver = new RelationResolver($this->resourceStub);
     }
 
     public function testResolveIdsReturnsEmptyOnEmptySkusWithoutQuerying(): void

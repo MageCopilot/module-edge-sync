@@ -54,11 +54,13 @@ class ProductSaveCommitAfterObserver implements ObserverInterface
         }
 
         $sku = (string) $product->getSku();
+        $nowMs = (int) round(microtime(true) * 1000);
         $payload = [
+            'updated_at_ms' => $nowMs,
+            'timestamp' => (int) floor($nowMs / 1000),
             'action' => 'upsert',
             'ids' => [$productId],
             'skus' => array_values(array_filter([$sku])),
-            'timestamp' => time(),
         ];
 
         $published = false;

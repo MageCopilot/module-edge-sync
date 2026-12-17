@@ -317,10 +317,10 @@ class ProductDataMapperTest extends TestCase
     public function testMapResolvesMsiStockIdViaStockResolver(): void
     {
         $stockResolverMock = $this->createMock(\Magento\InventorySalesApi\Api\StockResolverInterface::class);
-        $stockMock = $this->createMock(\Magento\InventoryApi\Api\Data\StockInterface::class);
+        $stockMock = $this->createStub(\Magento\InventoryApi\Api\Data\StockInterface::class);
         $stockMock->method('getStockId')->willReturn(3);
 
-        $websiteMock = $this->createMock(\Magento\Store\Api\Data\WebsiteInterface::class);
+        $websiteMock = $this->createStub(\Magento\Store\Api\Data\WebsiteInterface::class);
         $websiteMock->method('getCode')->willReturn('b2b_website');
 
         $this->storeManagerStub->method('getWebsite')->willReturn($websiteMock);
@@ -618,5 +618,106 @@ class ProductDataMapperTest extends TestCase
 
         $this->assertSame($externalUrl, $doc['image_url']);
         $this->assertSame([$externalUrl], $doc['images']);
+    }
+
+    public function testResetRuntimeCacheClearsCategoryAndCatalogRuleCaches(): void
+    {
+        $category1 = $this->createStub(Category::class);
+        $category1->method('getId')->willReturn(14);
+        $category1->method('getName')->willReturn('Old Category');
+        $category1->method('getUrlKey')->willReturn('old-category');
+
+        $category2 = $this->createStub(Category::class);
+        $category2->method('getId')->willReturn(14);
+        $category2->method('getName')->willReturn('Renamed Category');
+        $category2->method('getUrlKey')->willReturn('renamed-category');
+
+        $col1 = $this->createStub(CategoryCollection::class);
+        $col1->method('getIterator')->willReturn(new \ArrayIterator([$category1]));
+        $col2 = $this->createStub(CategoryCollection::class);
+        $col2->method('getIterator')->willReturn(new \ArrayIterator([$category2]));
+
+        $catFactoryStub = $this->createStub(CategoryCollectionFactory::class);
+        $catFactoryStub->method('create')->willReturnOnConsecutiveCalls($col1, $col2);
+
+        $ruleResolverMock = $this->createMock(\MageCopilot\EdgeSync\Service\CatalogRulePriceResolver::class);
+        $ruleResolverMock->expects($this->once())->method('clearCache');
+        $ruleResolverMock->method('getRulePrice')->willReturn(null);
+
+        $this->isSalableStub->method('execute')->willReturn(true);
+        $this->salableQtyStub->method('execute')->willReturn(5.0);
+
+        $mapper = new ProductDataMapper(
+            $catFactoryStub,
+            $this->stockRegistryStub,
+            $this->isSalableStub,
+            $this->salableQtyStub,
+            $this->storeManagerStub,
+            $this->loggerStub,
+            null,
+            null,
+            null,
+            null,
+            $ruleResolverMock
+        );
+
+        $productStub = new class extends Product {
+            public function __construct()
+            {
+            }
+            public function getId()
+            {
+                return 77;
+            }
+            public function getSku()
+            {
+                return 'CACHE-SKU-1';
+            }
+            public function getName()
+            {
+                return 'Cached Product';
+            }
+            public function getPrice()
+            {
+                return 50.0;
+            }
+            public function getSpecialPrice()
+            {
+                return null;
+            }
+            public function getCategoryIds()
+            {
+                return [14];
+            }
+            public function getImage()
+            {
+                return '';
+            }
+            public function getMediaGalleryEntries()
+            {
+                return [];
+            }
+            public function getUrlKey()
+            {
+                return 'cached-product';
+            }
+            public function getCreatedAt()
+            {
+                return '2026-01-01 00:00:00';
+            }
+            public function getTierPrices()
+            {
+                return [];
+            }
+        };
+
+        $docBefore = $mapper->map($productStub);
+        $this->assertSame(['Old Category'], $docBefore['category_names']);
+
+        $mapper->resetRuntimeCache();
+
+        $docAfter = $mapper->map($productStub);
+        $this->assertSame(['Renamed Category'], $docAfter['category_names']);
+        $this->assertSame(['renamed-category'], $docAfter['category_slugs']);
     }
 }

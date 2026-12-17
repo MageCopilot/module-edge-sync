@@ -19,14 +19,19 @@ use Magento\InventorySalesApi\Api\Data\SalesChannelInterface;
 use Magento\InventorySalesApi\Api\GetProductSalableQtyInterface;
 use Magento\InventorySalesApi\Api\IsProductSalableInterface;
 use Magento\InventorySalesApi\Api\StockResolverInterface;
+use Magento\Store\Api\Data\StoreInterface;
+use Magento\Store\Model\StoreManagerInterface;
+use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
+#[AllowMockObjectsWithoutExpectations]
 class ConsumerTest extends TestCase
 {
     private TypesenseClient&MockObject $typesenseClientMock;
-    private Config&MockObject $configMock;
+    private Config&Stub $configStub;
     private RelationResolver&MockObject $relationResolverMock;
     private Publisher&MockObject $publisherMock;
     private FailureRecorder&MockObject $failureRecorderMock;
@@ -41,8 +46,8 @@ class ConsumerTest extends TestCase
     protected function setUp(): void
     {
         $this->typesenseClientMock = $this->createMock(TypesenseClient::class);
-        $this->configMock = $this->createMock(Config::class);
-        $this->configMock->method('getCollectionName')->willReturn('products');
+        $this->configStub = $this->createStub(Config::class);
+        $this->configStub->method('getCollectionName')->willReturn('products');
 
         $this->relationResolverMock = $this->createMock(RelationResolver::class);
         $this->publisherMock = $this->createMock(Publisher::class);
@@ -59,11 +64,12 @@ class ConsumerTest extends TestCase
 
     private function createConsumer(
         ?IndexerService $indexerService,
-        ?StockResolverInterface $stockResolver
+        ?StockResolverInterface $stockResolver,
+        ?StoreManagerInterface $storeManager = null
     ): Consumer {
         return new Consumer(
             $this->typesenseClientMock,
-            $this->configMock,
+            $this->configStub,
             $this->relationResolverMock,
             $this->publisherMock,
             $this->failureRecorderMock,
@@ -72,7 +78,8 @@ class ConsumerTest extends TestCase
             $this->salableQtyMock,
             $this->loggerMock,
             $indexerService,
-            $stockResolver
+            $stockResolver,
+            $storeManager
         );
     }
 
@@ -135,10 +142,12 @@ class ConsumerTest extends TestCase
 
         $this->publisherMock->expects($this->once())
             ->method('publishProductSync')
-            ->with([
-                'parent_ids' => [9001, 9002],
-                'reason' => 'child_stock_change',
-            ]);
+            ->with($this->callback(static function (array $payload): bool {
+                return ($payload['parent_ids'] ?? null) === [9001, 9002]
+                    && ($payload['reason'] ?? null) === 'child_stock_change'
+                    && isset($payload['updated_at_ms'])
+                    && is_int($payload['updated_at_ms']);
+            }));
 
         $this->indexerServiceMock->expects($this->never())->method('reindexList');
         $this->loggerMock->expects($this->once())->method('debug');
@@ -355,5 +364,115 @@ class ConsumerTest extends TestCase
             ->willReturn(['indexed' => 2, 'deleted' => 0, 'failed' => 0]);
 
         $this->consumer->processProductMessage('{"skus":["SKU-A","SKU-B"]}');
+    }
+
+    public function testProcessProductMessageLogsCdcLatencyWhenEventTimestampPresent(): void
+    {
+        $eventTsMs = (int) round(microtime(true) * 1000) - 120;
+
+        $this->indexerServiceMock->expects($this->once())
+            ->method('reindexList')
+            ->with([55])
+            ->willReturn(['indexed' => 1, 'deleted' => 0, 'failed' => 0]);
+
+        $this->loggerMock->expects($this->once())
+            ->method('info')
+            ->with($this->callback(function (string $msg) use ($eventTsMs): bool {
+                return str_contains($msg, 'event_ts_ms=' . $eventTsMs)
+                    && str_contains($msg, 'cdc_latency_ms=')
+                    && !str_contains($msg, 'cdc_latency_ms=n/a');
+            }));
+
+        $payload = json_encode([
+            'action' => 'upsert',
+            'ids' => [55],
+            'updated_at_ms' => $eventTsMs,
+        ], JSON_THROW_ON_ERROR);
+
+        $this->consumer->processProductMessage($payload);
+    }
+
+    public function testStockMessagePropagatesUpdatesToAllStorePartitionsWhenStoreManagerProvided(): void
+    {
+        $defaultStore = $this->createStub(StoreInterface::class);
+        $defaultStore->method('getCode')->willReturn('default');
+        $esStore = $this->createStub(StoreInterface::class);
+        $esStore->method('getCode')->willReturn('es');
+        $ptStore = $this->createStub(StoreInterface::class);
+        $ptStore->method('getCode')->willReturn('pt');
+
+        $storeManagerStub = $this->createStub(StoreManagerInterface::class);
+        $storeManagerStub->method('getStores')->willReturn([$defaultStore, $esStore, $ptStore]);
+
+        $consumer = $this->createConsumer($this->indexerServiceMock, $this->stockResolverMock, $storeManagerStub);
+
+        $this->relationResolverMock->method('resolveIds')->willReturn(['SKU-1' => 10]);
+        $this->relationResolverMock->method('resolveParentIds')->willReturn([]);
+        $this->isSalableMock->method('execute')->willReturn(true);
+        $this->salableQtyMock->method('execute')->willReturn(8.0);
+
+        $updatedCollections = [];
+        $this->typesenseClientMock->expects($this->exactly(4))
+            ->method('updateDocuments')
+            ->willReturnCallback(function (string $col, array $docs) use (&$updatedCollections): array {
+                $updatedCollections[] = $col;
+                return ['success' => true, 'success_count' => count($docs), 'failed_count' => 0, 'items' => []];
+            });
+
+        $consumer->processMessage('{"skus":["SKU-1"]}');
+        $this->assertSame(['products', 'products_default', 'products_es', 'products_pt'], $updatedCollections);
+    }
+
+    public function testConsumersPersistLastProcessedMsAndLatencyToCache(): void
+    {
+        $cacheMock = $this->createMock(\Magento\Framework\App\CacheInterface::class);
+        $savedKeys = [];
+        $cacheMock->expects($this->exactly(4))
+            ->method('save')
+            ->willReturnCallback(function (string $data, string $id) use (&$savedKeys): bool {
+                $savedKeys[$id] = $data;
+                return true;
+            });
+
+        $this->relationResolverMock->method('resolveIds')->with(['SKU-CACHE'])->willReturn(['SKU-CACHE' => 55]);
+        $this->relationResolverMock->method('resolveParentIds')->willReturn([]);
+        $this->isSalableMock->method('execute')->willReturn(true);
+        $this->salableQtyMock->method('execute')->willReturn(5.0);
+        $this->typesenseClientMock->method('updateDocuments')->willReturn([
+            'success' => true,
+            'success_count' => 1,
+            'failed_count' => 0,
+            'items' => [],
+        ]);
+        $this->indexerServiceMock->method('reindexList')->willReturn([
+            'indexed' => 1,
+            'deleted' => 0,
+            'failed' => 0,
+        ]);
+
+        $consumer = new Consumer(
+            $this->typesenseClientMock,
+            $this->configStub,
+            $this->relationResolverMock,
+            $this->publisherMock,
+            $this->failureRecorderMock,
+            $this->transientBufferMock,
+            $this->isSalableMock,
+            $this->salableQtyMock,
+            $this->loggerMock,
+            $this->indexerServiceMock,
+            $this->stockResolverMock,
+            null,
+            $cacheMock
+        );
+
+        $eventTsMs = (int) round(microtime(true) * 1000) - 120;
+        $consumer->processMessage(json_encode(['skus' => ['SKU-CACHE'], 'updated_at_ms' => $eventTsMs], JSON_THROW_ON_ERROR));
+        $consumer->processProductMessage(json_encode(['ids' => [55], 'updated_at_ms' => $eventTsMs], JSON_THROW_ON_ERROR));
+
+        $this->assertArrayHasKey(Consumer::CACHE_LAST_PROCESSED_MS_STOCK, $savedKeys);
+        $this->assertArrayHasKey(Consumer::CACHE_LAST_CDC_LATENCY_MS_STOCK, $savedKeys);
+        $this->assertArrayHasKey(Consumer::CACHE_LAST_PROCESSED_MS_PRODUCT, $savedKeys);
+        $this->assertArrayHasKey(Consumer::CACHE_LAST_CDC_LATENCY_MS_PRODUCT, $savedKeys);
     }
 }

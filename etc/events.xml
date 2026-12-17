@@ -4,4 +4,12 @@
         <observer name="magecopilot_edgesync_product_save_commit_after"
                   instance="MageCopilot\EdgeSync\Observer\ProductSaveCommitAfterObserver"/>
     </event>
+    <event name="catalog_category_save_commit_after">
+        <observer name="magecopilot_edgesync_category_save_commit_after"
+                  instance="MageCopilot\EdgeSync\Observer\CategorySaveCommitAfterObserver"/>
+    </event>
+    <event name="catalog_category_move_after">
+        <observer name="magecopilot_edgesync_category_move_after"
+                  instance="MageCopilot\EdgeSync\Observer\CategorySaveCommitAfterObserver"/>
+    </event>
 </config>

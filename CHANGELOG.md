@@ -5,6 +5,15 @@ All notable changes to `magecopilot/module-edge-sync` will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-16
+
+### Added
+- **Zero-Downtime Blue-Green Alias Swaps**: Atomic Typesense collection alias rotation with copy-synonyms/rules, cleanup retention, and `LockManagerInterface` guard in `IndexerService` and `TypesenseClient`.
+- **Durable Mview Safety-Net CDC & Millisecond Freshness**: Mview subscription tooling (`MviewSubscriptionManager`, `EnableTypesenseMviewSubscription`, `MviewEnsureCommand`), 1-minute `MviewChangelogDispatcher` across `typesense_products_cl`, `inventory_cl`, and `inventory_reservation`, multi-store stock propagation, and `updated_at_ms` latency tracking across all publishers and `Consumer`.
+- **Category & Catalog Price Rule CDC**: `ProductDeltaDispatcher` chunked publisher with massive-batch changelog staggering, `CategorySaveCommitAfterObserver` with post-commit callback safety, `CatalogRuleApplyPlugin` around `IndexBuilder`, multi-timezone hourly `PriceWindowCheck`, and runtime cache resets (`ProductDataMapper::resetRuntimeCache()`, `CatalogRulePriceResolver::clearCache()`).
+- **Consumer Liveness & Anti-Memory-Leak Manifests**: Production Supervisor/Systemd units and idempotent Docker watchdog wrapper under `deploy/` (`--max-messages=5000`, `memory_limit=256M`, `--single-thread`).
+- **Decoupled Pipeline Telemetry Contract & Admin SLA Bar**: `Api\PipelineTelemetryProviderInterface`, `Service\NullPipelineTelemetryProvider`, per-queue `Consumer` progress tracking in cache, and `4. CDC Queue & Pipeline SLA` metrics in `SyncInspector` and `SurgicalSync`.
+
 ## [1.1.1] - 2026-12-12
 
 ### Added

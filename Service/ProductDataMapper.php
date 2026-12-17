@@ -61,6 +61,18 @@ class ProductDataMapper
     }
 
     /**
+     * Clear per-batch in-memory caches so long-running consumers observe category and rule updates.
+     */
+    public function resetRuntimeCache(): void
+    {
+        $this->categoryCache = [];
+        $this->swatchCache = [];
+        $this->productNameCache = [];
+        $this->customerGroupIdsCache = null;
+        $this->catalogRulePriceResolver?->clearCache();
+    }
+
+    /**
      * Map a Magento Product model to Typesense schema format.
      *
      * @param Product $product

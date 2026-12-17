@@ -60,12 +60,14 @@ class ProductDeleteSyncPlugin
         $result = $proceed($object);
 
         if ($productId > 0) {
+            $nowMs = (int) round(microtime(true) * 1000);
             $payload = [
+                'updated_at_ms' => $nowMs,
+                'timestamp' => (int) floor($nowMs / 1000),
                 'action' => 'delete',
                 'ids' => [$productId],
                 'parent_ids' => $parentIds,
                 'skus' => array_values(array_filter([$sku])),
-                'timestamp' => time()
             ];
 
             $published = false;

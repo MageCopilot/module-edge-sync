@@ -7,27 +7,30 @@ namespace MageCopilot\EdgeSync\Test\Unit\Service;
 use MageCopilot\EdgeSync\Service\FailureRecorder;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
+use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
+#[AllowMockObjectsWithoutExpectations]
 class FailureRecorderTest extends TestCase
 {
-    private ResourceConnection&MockObject $resourceMock;
+    private ResourceConnection&Stub $resourceStub;
     private AdapterInterface&MockObject $connectionMock;
     private LoggerInterface&MockObject $loggerMock;
     private FailureRecorder $recorder;
 
     protected function setUp(): void
     {
-        $this->resourceMock = $this->createMock(ResourceConnection::class);
+        $this->resourceStub = $this->createStub(ResourceConnection::class);
         $this->connectionMock = $this->createMock(AdapterInterface::class);
         $this->loggerMock = $this->createMock(LoggerInterface::class);
 
-        $this->resourceMock->method('getConnection')->willReturn($this->connectionMock);
-        $this->resourceMock->method('getTableName')->with(FailureRecorder::TABLE_NAME)->willReturn(FailureRecorder::TABLE_NAME);
+        $this->resourceStub->method('getConnection')->willReturn($this->connectionMock);
+        $this->resourceStub->method('getTableName')->with(FailureRecorder::TABLE_NAME)->willReturn(FailureRecorder::TABLE_NAME);
 
-        $this->recorder = new FailureRecorder($this->resourceMock, $this->loggerMock);
+        $this->recorder = new FailureRecorder($this->resourceStub, $this->loggerMock);
     }
 
     public function testRecordPersistsUsingInsertOnDuplicateAndNormalizesNullSku(): void

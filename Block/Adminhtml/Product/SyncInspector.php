@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace MageCopilot\EdgeSync\Block\Adminhtml\Product;
 
+use MageCopilot\EdgeSync\Api\PipelineTelemetryProviderInterface;
 use Magento\Backend\Block\Template;
 use Magento\Backend\Block\Template\Context;
 use Magento\Catalog\Model\Product;
@@ -28,11 +29,13 @@ class SyncInspector extends Template
      * @param Context $context
      * @param Registry $coreRegistry
      * @param array<string, mixed> $data
+     * @param PipelineTelemetryProviderInterface|null $telemetryProvider
      */
     public function __construct(
         Context $context,
         private Registry $coreRegistry,
-        array $data = []
+        array $data = [],
+        private ?PipelineTelemetryProviderInterface $telemetryProvider = null
     ) {
         parent::__construct($context, $data);
     }
@@ -87,5 +90,45 @@ class SyncInspector extends Template
     public function getGeneratePreviewTokenUrl(): string
     {
         return $this->getUrl('magecopilot/product/generatePreviewToken');
+    }
+
+    /**
+     * Return live CDC queue depth, lag, DLQ depth, consumer counts, and SLA status.
+     *
+     * @return array{
+     *     telemetry_available: bool,
+     *     sla_status: string,
+     *     queue_depth: int,
+     *     oldest_message_age_ms: int,
+     *     dlq_depth: int,
+     *     product_consumers: int,
+     *     stock_consumers: int,
+     *     last_processed_ms_product: int|null,
+     *     last_processed_ms_stock: int|null,
+     *     checked_at_ms: int
+     * }
+     */
+    public function getPipelineTelemetry(): array
+    {
+        if ($this->telemetryProvider !== null) {
+            try {
+                return $this->telemetryProvider->getSnapshot();
+            } catch (\Throwable) {
+                // Fall back to unavailable snapshot below
+            }
+        }
+
+        return [
+            'telemetry_available' => false,
+            'sla_status' => 'unavailable',
+            'queue_depth' => 0,
+            'oldest_message_age_ms' => 0,
+            'dlq_depth' => 0,
+            'product_consumers' => 0,
+            'stock_consumers' => 0,
+            'last_processed_ms_product' => null,
+            'last_processed_ms_stock' => null,
+            'checked_at_ms' => 0,
+        ];
     }
 }

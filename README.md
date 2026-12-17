@@ -93,9 +93,54 @@ bin/magento indexer:status typesense_products
 Start the queue consumers for background delta synchronization:
 
 ```bash
-bin/magento queue:consumers:start magecopilot_typesense_product_sync
-bin/magento queue:consumers:start magecopilot_typesense_stock_sync
+php -d memory_limit=256M bin/magento queue:consumers:start magecopilot_typesense_product_sync --max-messages=5000 --single-thread
+php -d memory_limit=256M bin/magento queue:consumers:start magecopilot_typesense_stock_sync --max-messages=5000 --single-thread
 ```
+
+## Production Process Supervision (Liveness and Anti-Memory-Leak)
+
+Magento `queue:consumers:start` does not expose a `--max-memory` CLI option. To prevent PHP CLI memory growth and guarantee automatic restarts in under 3 seconds with zero message loss (AMQP manual ACK happens after callback completion), EdgeSync ships official manifests under `deploy/`:
+
+1. **Supervisor** (`deploy/supervisor/magecopilot-edgesync.conf`):
+   ```bash
+   sudo cp deploy/supervisor/magecopilot-edgesync.conf /etc/supervisor/conf.d/magecopilot-edgesync.conf
+   sudo supervisorctl reread
+   sudo supervisorctl update
+   sudo supervisorctl status magecopilot_edgesync:*
+   ```
+
+2. **Systemd** (`deploy/systemd/magecopilot-edgesync-product.service` and `deploy/systemd/magecopilot-edgesync-stock.service`):
+   ```bash
+   sudo cp deploy/systemd/magecopilot-edgesync-*.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now magecopilot-edgesync-product magecopilot-edgesync-stock
+   sudo systemctl status magecopilot-edgesync-product magecopilot-edgesync-stock
+   ```
+   Both units set `StartLimitIntervalSec=0`, `Restart=always`, `RestartSec=3`, `MemoryHigh=272M`, and `MemoryMax=320M` alongside PHP `-d memory_limit=256M` and `--max-messages=5000 --single-thread`.
+
+3. **Docker / Local Watchdog Wrapper** (`deploy/bin/start-edgesync-consumers.sh`):
+   ```bash
+   # Start both consumers idempotently under a restart watchdog
+   app/code/MageCopilot/EdgeSync/deploy/bin/start-edgesync-consumers.sh ensure
+
+   # Inspect running watchdog and worker PIDs
+   app/code/MageCopilot/EdgeSync/deploy/bin/start-edgesync-consumers.sh status
+
+   # Graceful shutdown
+   app/code/MageCopilot/EdgeSync/deploy/bin/start-edgesync-consumers.sh stop
+   ```
+
+4. **Disable Magento Cron Consumer Runner Collision (`app/etc/env.php`):**
+   When Supervisor, Systemd, or the watchdog manages these consumers, exclude them from `cron_consumers_runner` (or set `'cron_run' => false`) so cron does not spawn competing processes:
+   ```php
+   'cron_consumers_runner' => [
+       'cron_run' => true,
+       'consumers' => [
+           // Exclude magecopilot_typesense_product_sync and magecopilot_typesense_stock_sync
+       ],
+   ],
+   ```
+   Note: Never run Magento core HTTP traffic under worker-mode runtimes (Swoole or FrankenPHP worker mode); keep HTTP on PHP-FPM + OPcache and run only dedicated CLI queue workers with `--max-messages=5000`.
 
 EdgeSync also provides dedicated CLI commands for indexing, SKU validation, feed export, seeding, and pipeline diagnostics:
 

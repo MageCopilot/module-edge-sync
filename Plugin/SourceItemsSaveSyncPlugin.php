@@ -42,10 +42,12 @@ class SourceItemsSaveSyncPlugin
 
             if (!empty($skus)) {
                 $uniqueSkus = array_values(array_unique($skus));
+                $nowMs = (int) round(microtime(true) * 1000);
                 $this->publisher->publish([
+                    'updated_at_ms' => $nowMs,
+                    'timestamp' => (int) floor($nowMs / 1000),
                     'type' => 'stock_delta_update',
                     'skus' => $uniqueSkus,
-                    'timestamp' => time()
                 ]);
                 $this->logger->info(sprintf(
                     '[MageCopilot_EdgeSync] Dispatched MSI source item updates for %d SKUs',

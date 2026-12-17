@@ -15,9 +15,11 @@ use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\Controller\Result\Json;
 use Magento\Framework\Controller\Result\JsonFactory;
+use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
+#[AllowMockObjectsWithoutExpectations]
 class SurgicalSyncTest extends TestCase
 {
     private ProductRepositoryInterface $productRepositoryMock;
@@ -33,17 +35,17 @@ class SurgicalSyncTest extends TestCase
 
     protected function setUp(): void
     {
-        $contextMock = $this->createMock(Context::class);
-        $this->requestMock = $this->createMock(RequestInterface::class);
-        $contextMock->method('getRequest')->willReturn($this->requestMock);
+        $contextStub = $this->createStub(Context::class);
+        $this->requestMock = $this->createStub(RequestInterface::class);
+        $contextStub->method('getRequest')->willReturn($this->requestMock);
 
-        $this->productRepositoryMock = $this->createMock(ProductRepositoryInterface::class);
+        $this->productRepositoryMock = $this->createStub(ProductRepositoryInterface::class);
         $this->indexerServiceMock = $this->createMock(IndexerService::class);
-        $this->typesenseClientMock = $this->createMock(TypesenseClient::class);
-        $this->typesenseConfigMock = $this->createMock(TypesenseConfig::class);
-        $this->resultJsonFactoryMock = $this->createMock(JsonFactory::class);
-        $this->scopeConfigMock = $this->createMock(ScopeConfigInterface::class);
-        $this->loggerMock = $this->createMock(LoggerInterface::class);
+        $this->typesenseClientMock = $this->createStub(TypesenseClient::class);
+        $this->typesenseConfigMock = $this->createStub(TypesenseConfig::class);
+        $this->resultJsonFactoryMock = $this->createStub(JsonFactory::class);
+        $this->scopeConfigMock = $this->createStub(ScopeConfigInterface::class);
+        $this->loggerMock = $this->createStub(LoggerInterface::class);
 
         $this->jsonResultMock = $this->createMock(Json::class);
         $this->jsonResultMock->method('setData')->willReturnSelf();
@@ -52,7 +54,7 @@ class SurgicalSyncTest extends TestCase
         $this->typesenseConfigMock->method('getCollectionName')->willReturn('products');
 
         $this->controller = new SurgicalSync(
-            $contextMock,
+            $contextStub,
             $this->productRepositoryMock,
             $this->indexerServiceMock,
             $this->typesenseClientMock,
@@ -89,7 +91,7 @@ class SurgicalSyncTest extends TestCase
                 ['action', 'inspect', 'inspect']
             ]);
 
-        $productMock = $this->createMock(\Magento\Catalog\Model\Product::class);
+        $productMock = $this->createStub(\Magento\Catalog\Model\Product::class);
         $productMock->method('getId')->willReturn(42);
         $productMock->method('getSku')->willReturn('SKU-BALL-VALVE');
         $productMock->method('getName')->willReturn('High Pressure Ball Valve');
@@ -131,7 +133,7 @@ class SurgicalSyncTest extends TestCase
                 ['action', 'inspect', 'purge_sync']
             ]);
 
-        $productMock = $this->createMock(\Magento\Catalog\Model\Product::class);
+        $productMock = $this->createStub(\Magento\Catalog\Model\Product::class);
         $productMock->method('getId')->willReturn(42);
         $productMock->method('getSku')->willReturn('SKU-BALL-VALVE');
         $productMock->method('getName')->willReturn('High Pressure Ball Valve');

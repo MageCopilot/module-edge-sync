@@ -11,9 +11,14 @@ class Config
 {
     private const XML_PATH_ENABLED = 'magecopilot_edgesync/general/enabled';
     private const XML_PATH_HOST = 'magecopilot_edgesync/general/typesense_host';
+    private const XML_PATH_NODES = 'magecopilot_edgesync/general/typesense_nodes';
     private const XML_PATH_API_KEY = 'magecopilot_edgesync/general/typesense_api_key';
     private const XML_PATH_COLLECTION = 'magecopilot_edgesync/general/collection_name';
     private const XML_PATH_BATCH_SIZE = 'magecopilot_edgesync/general/batch_size';
+    private const XML_PATH_MVIEW_SAFETY_NET_ENABLED = 'magecopilot_edgesync/mview/safety_net_enabled';
+    private const XML_PATH_MVIEW_DISPATCH_LIMIT = 'magecopilot_edgesync/mview/dispatch_limit';
+    private const XML_PATH_MVIEW_CHUNK_SIZE = 'magecopilot_edgesync/mview/chunk_size';
+    private const XML_PATH_MVIEW_MASSIVE_THRESHOLD = 'magecopilot_edgesync/mview/massive_batch_threshold';
     private const XML_PATH_EMBEDDING_ENABLED = 'magecopilot_edgesync/embedding/enabled';
     private const XML_PATH_EMBEDDING_PROVIDER = 'magecopilot_edgesync/embedding/provider';
     private const XML_PATH_EMBEDDING_API_KEY = 'magecopilot_edgesync/embedding/api_key';
@@ -39,6 +44,38 @@ class Config
     {
         $host = (string) $this->scopeConfig->getValue(self::XML_PATH_HOST, ScopeInterface::SCOPE_STORE, $storeId);
         return rtrim($host ?: 'http://typesense:8108', '/');
+    }
+
+    /**
+     * Resolve configured Typesense cluster node URLs for multi-node HA failover.
+     *
+     * @param int|null $storeId
+     * @return list<string>
+     */
+    public function getNodes(?int $storeId = null): array
+    {
+        $rawNodes = (string) $this->scopeConfig->getValue(
+            self::XML_PATH_NODES,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+        $nodes = [];
+
+        if (trim($rawNodes) !== '') {
+            $parts = preg_split('/[\s,]+/', trim($rawNodes)) ?: [];
+            foreach ($parts as $candidate) {
+                $normalized = rtrim(trim($candidate), '/');
+                if ($normalized !== '' && !in_array($normalized, $nodes, true)) {
+                    $nodes[] = $normalized;
+                }
+            }
+        }
+
+        if ($nodes === []) {
+            $nodes[] = $this->getHost($storeId);
+        }
+
+        return $nodes;
     }
 
     public function getApiKey(?int $storeId = null): string
@@ -112,5 +149,69 @@ class Config
     {
         $dim = (int) $this->scopeConfig->getValue(self::XML_PATH_EMBEDDING_DIMENSIONS, ScopeInterface::SCOPE_STORE, $storeId);
         return $dim > 0 ? $dim : 512;
+    }
+
+    /**
+     * Check whether the 1-minute Mview changelog safety-net dispatcher is enabled.
+     *
+     * @param int|null $storeId
+     * @return bool
+     */
+    public function isMviewSafetyNetEnabled(?int $storeId = null): bool
+    {
+        $val = $this->scopeConfig->getValue(
+            self::XML_PATH_MVIEW_SAFETY_NET_ENABLED,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+        return $val === null ? true : (bool) $val;
+    }
+
+    /**
+     * Maximum number of changelog IDs dispatched per Mview safety-net cron run.
+     *
+     * @param int|null $storeId
+     * @return int
+     */
+    public function getMviewDispatchLimit(?int $storeId = null): int
+    {
+        $limit = (int) $this->scopeConfig->getValue(
+            self::XML_PATH_MVIEW_DISPATCH_LIMIT,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+        return $limit > 0 ? $limit : 500;
+    }
+
+    /**
+     * Number of product IDs packed per AMQP message by Mview dispatchers.
+     *
+     * @param int|null $storeId
+     * @return int
+     */
+    public function getMviewChunkSize(?int $storeId = null): int
+    {
+        $chunkSize = (int) $this->scopeConfig->getValue(
+            self::XML_PATH_MVIEW_CHUNK_SIZE,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+        return $chunkSize > 0 ? $chunkSize : 100;
+    }
+
+    /**
+     * Threshold above which failed AMQP dispatches defer to staggered Mview changelog.
+     *
+     * @param int|null $storeId
+     * @return int
+     */
+    public function getMassiveBatchThreshold(?int $storeId = null): int
+    {
+        $threshold = (int) $this->scopeConfig->getValue(
+            self::XML_PATH_MVIEW_MASSIVE_THRESHOLD,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+        return $threshold > 0 ? $threshold : 5000;
     }
 }

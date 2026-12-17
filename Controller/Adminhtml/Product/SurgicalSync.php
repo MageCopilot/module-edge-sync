@@ -22,6 +22,7 @@ use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Controller\Result\Json;
 use Magento\Framework\Controller\Result\JsonFactory;
+use MageCopilot\EdgeSync\Api\PipelineTelemetryProviderInterface;
 use MageCopilot\EdgeSync\Model\Client\TypesenseClient;
 use MageCopilot\EdgeSync\Model\Config as TypesenseConfig;
 use MageCopilot\EdgeSync\Service\IndexerService;
@@ -42,7 +43,8 @@ class SurgicalSync extends Action implements HttpGetActionInterface, HttpPostAct
         private TypesenseConfig $typesenseConfig,
         private JsonFactory $resultJsonFactory,
         private ScopeConfigInterface $scopeConfig,
-        private LoggerInterface $logger
+        private LoggerInterface $logger,
+        private ?PipelineTelemetryProviderInterface $telemetryProvider = null
     ) {
         parent::__construct($context);
     }
@@ -142,6 +144,14 @@ class SurgicalSync extends Action implements HttpGetActionInterface, HttpPostAct
             $cdnData = $this->inspectCloudflareCdn($productUrl, $productId);
 
             $totalDuration = round((microtime(true) - $startTime) * 1000, 2);
+            $pipelineTelemetry = null;
+            if ($this->telemetryProvider !== null) {
+                try {
+                    $pipelineTelemetry = $this->telemetryProvider->getSnapshot();
+                } catch (\Throwable) {
+                    $pipelineTelemetry = null;
+                }
+            }
 
             $result->setData([
                 'success' => true,
@@ -152,7 +162,8 @@ class SurgicalSync extends Action implements HttpGetActionInterface, HttpPostAct
                 'duration_ms' => $totalDuration,
                 'mariadb' => $mariaDbData,
                 'typesense' => $typesenseData,
-                'cloudflare' => $cdnData
+                'cloudflare' => $cdnData,
+                'pipeline_telemetry' => $pipelineTelemetry
             ]);
             return $result;
         } catch (\Throwable $e) {

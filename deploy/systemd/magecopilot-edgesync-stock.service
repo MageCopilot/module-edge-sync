@@ -1,0 +1,27 @@
+[Unit]
+Description=MageCopilot EdgeSync Stock CDC Queue Consumer
+After=network-online.target mariadb.service mysql.service rabbitmq-server.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/var/www/html
+ExecStart=/usr/bin/php -d memory_limit=256M /var/www/html/bin/magento queue:consumers:start magecopilot_typesense_stock_sync --max-messages=5000 --single-thread
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+KillMode=mixed
+MemoryHigh=272M
+MemoryMax=320M
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=magecopilot-edgesync-stock
+
+[Install]
+WantedBy=multi-user.target

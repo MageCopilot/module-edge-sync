@@ -11,51 +11,41 @@ use Magento\Framework\Filesystem;
 use Magento\Framework\Filesystem\Directory\WriteInterface;
 use Magento\Store\Model\StoreManagerInterface;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
 class TypesenseFeedExporterServiceTest extends TestCase
 {
-    /** @var Config&MockObject */
-    private Config&MockObject $configMock;
-
-    /** @var Filesystem&MockObject */
+    private Config&Stub $configStub;
     private Filesystem&MockObject $filesystemMock;
-
-    /** @var WriteInterface&MockObject */
-    private WriteInterface&MockObject $mediaDirectoryMock;
-
-    /** @var StoreManagerInterface&MockObject */
-    private StoreManagerInterface&MockObject $storeManagerMock;
-
-    /** @var Escaper&MockObject */
-    private Escaper&MockObject $escaperMock;
-
-    /** @var LoggerInterface&MockObject */
-    private LoggerInterface&MockObject $loggerMock;
+    private WriteInterface&Stub $mediaDirectoryStub;
+    private StoreManagerInterface&Stub $storeManagerStub;
+    private Escaper&Stub $escaperStub;
+    private LoggerInterface&Stub $loggerStub;
 
     private TypesenseFeedExporterService $service;
 
     protected function setUp(): void
     {
-        $this->configMock = $this->createMock(Config::class);
+        $this->configStub = $this->createStub(Config::class);
         $this->filesystemMock = $this->createMock(Filesystem::class);
-        $this->mediaDirectoryMock = $this->createMock(WriteInterface::class);
-        $this->storeManagerMock = $this->createMock(StoreManagerInterface::class);
-        $this->escaperMock = $this->createMock(Escaper::class);
-        $this->loggerMock = $this->createMock(LoggerInterface::class);
+        $this->mediaDirectoryStub = $this->createStub(WriteInterface::class);
+        $this->storeManagerStub = $this->createStub(StoreManagerInterface::class);
+        $this->escaperStub = $this->createStub(Escaper::class);
+        $this->loggerStub = $this->createStub(LoggerInterface::class);
 
         $this->filesystemMock->expects($this->once())
             ->method('getDirectoryWrite')
             ->with(DirectoryList::MEDIA)
-            ->willReturn($this->mediaDirectoryMock);
+            ->willReturn($this->mediaDirectoryStub);
 
         $this->service = new TypesenseFeedExporterService(
-            $this->configMock,
+            $this->configStub,
             $this->filesystemMock,
-            $this->storeManagerMock,
-            $this->escaperMock,
-            $this->loggerMock
+            $this->storeManagerStub,
+            $this->escaperStub,
+            $this->loggerStub
         );
     }
 
