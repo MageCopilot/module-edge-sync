@@ -99,4 +99,28 @@ class ConsumerDiWiringTest extends TestCase
             );
         }
     }
+
+    public function testIndexerServiceArgumentsAreExplicitlyWiredInDiXml(): void
+    {
+        $diPath = dirname(__DIR__, 4) . '/etc/di.xml';
+        $this->assertFileExists($diPath);
+
+        $xml = simplexml_load_file($diPath);
+        $this->assertNotFalse($xml, 'di.xml must be valid XML');
+
+        $indexerTypes = $xml->xpath(
+            sprintf('/config/type[@name="%s"]', IndexerService::class)
+        );
+        $this->assertNotEmpty($indexerTypes, 'IndexerService <type> declaration missing in di.xml');
+
+        $arguments = [];
+        foreach ($indexerTypes[0]->arguments->argument ?? [] as $arg) {
+            $arguments[(string) $arg['name']] = trim((string) $arg);
+        }
+
+        $this->assertSame(\Magento\Framework\App\ResourceConnection::class, $arguments['resourceConnection'] ?? null);
+        $this->assertSame(\Magento\Framework\Lock\LockManagerInterface::class, $arguments['lockManager'] ?? null);
+        $this->assertSame(\Magento\Store\Model\App\Emulation::class, $arguments['appEmulation'] ?? null);
+        $this->assertSame(\Magento\Framework\App\State::class, $arguments['appState'] ?? null);
+    }
 }

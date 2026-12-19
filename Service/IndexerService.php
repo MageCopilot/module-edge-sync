@@ -9,8 +9,13 @@ use MageCopilot\EdgeSync\Model\Schema\ProductSchema;
 use Magento\Catalog\Model\Product\Attribute\Source\Status;
 use Magento\Catalog\Model\Product\Visibility;
 use Magento\Catalog\Model\ResourceModel\Product\CollectionFactory as ProductCollectionFactory;
+use Magento\Framework\App\Area;
 use Magento\Framework\App\ResourceConnection;
+use Magento\Framework\App\State;
+use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Lock\LockManagerInterface;
+use Magento\Store\Api\Data\StoreInterface;
+use Magento\Store\Model\App\Emulation;
 use Magento\Store\Model\StoreManagerInterface;
 use Psr\Log\LoggerInterface;
 
@@ -27,7 +32,9 @@ class IndexerService
         private LoggerInterface $logger,
         private StoreManagerInterface $storeManager,
         private ?ResourceConnection $resourceConnection = null,
-        private ?LockManagerInterface $lockManager = null
+        private ?LockManagerInterface $lockManager = null,
+        private ?Emulation $appEmulation = null,
+        private ?State $appState = null
     ) {
     }
 
@@ -129,9 +136,9 @@ class IndexerService
      * @phpstan-param array<string, string> $physicalMap
      * @param array $unswappedPhysical Tracked unswapped collections
      * @phpstan-param array<string, string> $unswappedPhysical
-     * @return void
+     * @return array{alias_swap_ms: float, cleanup_ms: float}
      */
-    private function swapAllAliasesAtomically(array $physicalMap, array &$unswappedPhysical): void
+    private function swapAllAliasesAtomically(array $physicalMap, array &$unswappedPhysical): array
     {
         $swapPlan = [];
         foreach ($physicalMap as $logicalName => $physicalName) {
@@ -174,6 +181,7 @@ class IndexerService
 
         // Execute all alias flips back-to-back before deleting any old physical collections
         $oldPhysicalToDelete = [];
+        $swapStart = microtime(true);
         foreach ($swapPlan as $entry) {
             if ($entry['mode'] === 'legacy') {
                 $this->client->deleteCollection($entry['logical']);
@@ -184,10 +192,18 @@ class IndexerService
                 $oldPhysicalToDelete[] = $entry['old_physical'];
             }
         }
+        $aliasSwapMs = round((microtime(true) - $swapStart) * 1000, 2);
 
+        $cleanupStart = microtime(true);
         foreach ($oldPhysicalToDelete as $oldPhysical) {
             $this->client->deleteCollection($oldPhysical);
         }
+        $cleanupMs = round((microtime(true) - $cleanupStart) * 1000, 2);
+
+        return [
+            'alias_swap_ms' => $aliasSwapMs,
+            'cleanup_ms' => $cleanupMs,
+        ];
     }
 
     /**
@@ -195,7 +211,15 @@ class IndexerService
      *
      * @param bool $recreateCollection
      * @param string|null $targetStore Optional store code (e.g. 'es', 'pt', 'default')
-     * @return array{total: int, indexed: int, failed: int, duration_seconds: float}
+     * @return array{
+     *   total: int,
+     *   indexed: int,
+     *   failed: int,
+     *   duration_seconds: float,
+     *   alias_swap_ms: float,
+     *   cleanup_ms: float,
+     *   peak_memory_mb: float
+     * }
      */
     public function reindexAll(bool $recreateCollection = false, ?string $targetStore = null): array
     {
@@ -205,12 +229,21 @@ class IndexerService
         $startClVersionId = $this->getMaxChangelogVersionId();
 
         $mainCollection = $this->config->getCollectionName();
-        $targetStores = $this->resolveTargetStoreNames($targetStore);
-        $logicalTargets = array_merge([$mainCollection], $targetStores);
+        $partitions = $this->resolveStorePartitions($targetStore);
+        $targetStores = array_map(
+            static fn(array $partition): string => $partition['collection'],
+            $partitions
+        );
+        $includeMain = $this->shouldIncludeMainCollection($targetStore);
+        $logicalTargets = $includeMain
+            ? array_merge([$mainCollection], $targetStores)
+            : $targetStores;
 
         $useBlueGreen = $recreateCollection || !$this->allCollectionsExist($logicalTargets);
         $physicalMap = [];
         $unswappedPhysical = [];
+        $aliasSwapMs = 0.0;
+        $cleanupMs = 0.0;
 
         if ($useBlueGreen) {
             $lockAcquired = false;
@@ -240,11 +273,7 @@ class IndexerService
                     $unswappedPhysical[$logicalName] = $physicalName;
                 }
 
-                $targetPhysicalList = array_values($physicalMap);
-                $stats = $this->indexFullCatalogIntoTargets(
-                    $physicalMap[$mainCollection],
-                    array_values(array_diff_key($physicalMap, [$mainCollection => true]))
-                );
+                $stats = $this->indexPartitionsFullCatalog($mainCollection, $partitions, $physicalMap);
 
                 if ($stats['total'] > 0
                     && ($stats['failed'] > $stats['indexed'] || $stats['indexed'] === 0)
@@ -261,12 +290,16 @@ class IndexerService
                 $deltaStats = $this->catchUpDeltasDuringRebuild(
                     $startedAtDb,
                     $startClVersionId,
-                    $targetPhysicalList
+                    $mainCollection,
+                    $partitions,
+                    $physicalMap
                 );
                 $stats['indexed'] += $deltaStats['indexed'];
                 $stats['failed'] += $deltaStats['failed'];
 
-                $this->swapAllAliasesAtomically($physicalMap, $unswappedPhysical);
+                $swapTiming = $this->swapAllAliasesAtomically($physicalMap, $unswappedPhysical);
+                $aliasSwapMs = $swapTiming['alias_swap_ms'];
+                $cleanupMs = $swapTiming['cleanup_ms'];
             } catch (\Throwable $e) {
                 $this->cleanupPhysicalCollections(array_values($unswappedPhysical));
                 throw $e;
@@ -280,46 +313,241 @@ class IndexerService
                 $physicalMap[$logicalName] = $this->client->resolvePhysicalCollectionName($logicalName);
             }
 
-            $stats = $this->indexFullCatalogIntoTargets(
-                $physicalMap[$mainCollection],
-                array_values(array_diff_key($physicalMap, [$mainCollection => true]))
-            );
+            $stats = $this->indexPartitionsFullCatalog($mainCollection, $partitions, $physicalMap);
         }
 
         $duration = round(microtime(true) - $startTime, 2);
+        $peakMemoryMb = round(memory_get_peak_usage(true) / 1048576, 2);
 
         return [
             'total' => $stats['total'],
             'indexed' => $stats['indexed'],
             'failed' => $stats['failed'],
             'duration_seconds' => $duration,
+            'alias_swap_ms' => $aliasSwapMs,
+            'cleanup_ms' => $cleanupMs,
+            'peak_memory_mb' => $peakMemoryMb,
         ];
     }
 
     /**
-     * Resolve target store partition collection names.
+     * Resolve active store views with store IDs and logical partition names.
      *
      * @param string|null $targetStore
-     * @return list<string>
+     * @return list<array{code: string, id: int|null, collection: string}>
      */
-    private function resolveTargetStoreNames(?string $targetStore): array
+    private function resolveStorePartitions(?string $targetStore): array
     {
+        $storesByCode = [];
+        try {
+            foreach ($this->storeManager->getStores(false) as $store) {
+                if (!$store instanceof StoreInterface) {
+                    continue;
+                }
+                $code = (string) $store->getCode();
+                if ($code === '') {
+                    continue;
+                }
+                $storeId = (int) $store->getId();
+                $storesByCode[$code] = [
+                    'code' => $code,
+                    'id' => $storeId > 0 ? $storeId : null,
+                    'collection' => "products_{$code}",
+                ];
+            }
+        } catch (\Throwable $e) {
+            $this->logger->debug(
+                '[MageCopilot_EdgeSync] Unable to list active stores: ' . $e->getMessage()
+            );
+        }
+
         if ($targetStore !== null && $targetStore !== '') {
-            return ["products_{$targetStore}"];
+            return [$storesByCode[$targetStore] ?? [
+                'code' => $targetStore,
+                'id' => null,
+                'collection' => "products_{$targetStore}",
+            ]];
         }
 
-        $partitionedStores = array_map(
-            fn(\Magento\Store\Api\Data\StoreInterface $store) => (string) $store->getCode(),
-            $this->storeManager->getStores(false)
-        );
-        if (!in_array('default', $partitionedStores, true)) {
-            $partitionedStores[] = 'default';
+        if (!isset($storesByCode['default'])) {
+            $storesByCode['default'] = [
+                'code' => 'default',
+                'id' => null,
+                'collection' => 'products_default',
+            ];
         }
 
-        return array_values(array_map(
-            static fn(string $storeCode): string => "products_{$storeCode}",
-            $partitionedStores
-        ));
+        return array_values($storesByCode);
+    }
+
+    /**
+     * Determine whether the primary "products" alias should be included alongside store partitions.
+     *
+     * Targeted rebuilds for non-default stores (e.g. --store=es) update only products_es
+     * without overwriting the primary products alias.
+     *
+     * @param string|null $targetStore
+     * @return bool
+     */
+    private function shouldIncludeMainCollection(?string $targetStore): bool
+    {
+        return $targetStore === null || $targetStore === '' || $targetStore === 'default';
+    }
+
+    /**
+     * Run full-catalog indexing across store partitions, emulating each active store when Emulation is available.
+     *
+     * @param string $mainCollection
+     * @param array $partitions
+     * @param array $targetMap Logical collection name => target collection name
+     * @phpstan-param list<array{code: string, id: int|null, collection: string}> $partitions
+     * @phpstan-param array<string, string> $targetMap
+     * @return array
+     * @phpstan-return array{total: int, indexed: int, failed: int}
+     */
+    private function indexPartitionsFullCatalog(
+        string $mainCollection,
+        array $partitions,
+        array $targetMap
+    ): array {
+        $hasMainTarget = isset($targetMap[$mainCollection]);
+
+        if ($this->appEmulation === null || !$this->hasEmulatableStore($partitions)) {
+            $primaryTarget = $hasMainTarget
+                ? $targetMap[$mainCollection]
+                : $targetMap[$partitions[0]['collection']];
+            $secondaryTargets = array_values(array_diff_key(
+                $targetMap,
+                $hasMainTarget ? [$mainCollection => true] : [$partitions[0]['collection'] => true]
+            ));
+
+            return $this->indexFullCatalogIntoTargets($primaryTarget, $secondaryTargets);
+        }
+
+        $primaryIndex = $this->findPrimaryPartitionIndex($partitions);
+        $primaryStats = ['total' => 0, 'indexed' => 0, 'failed' => 0];
+        $extraFailures = 0;
+
+        foreach ($partitions as $idx => $partition) {
+            $partitionTarget = $targetMap[$partition['collection']];
+            $isPrimary = ($idx === $primaryIndex);
+            if ($isPrimary && $hasMainTarget) {
+                $primaryTarget = $targetMap[$mainCollection];
+                $secondaryTargets = [$partitionTarget];
+            } else {
+                $primaryTarget = $partitionTarget;
+                $secondaryTargets = [];
+            }
+
+            $storeStats = $this->runInStoreEmulation(
+                $partition['id'],
+                fn(?int $emulatedStoreId): array => $this->indexFullCatalogIntoTargets(
+                    $primaryTarget,
+                    $secondaryTargets,
+                    $emulatedStoreId
+                )
+            );
+
+            $this->logger->info(sprintf(
+                '[MageCopilot_EdgeSync] Store "%s" full index pass: total=%d, indexed=%d, failed=%d',
+                $partition['code'],
+                $storeStats['total'],
+                $storeStats['indexed'],
+                $storeStats['failed']
+            ));
+
+            if ($isPrimary) {
+                $primaryStats = $storeStats;
+            } else {
+                $extraFailures += $storeStats['failed'];
+            }
+        }
+
+        $primaryStats['failed'] += $extraFailures;
+
+        return $primaryStats;
+    }
+
+    /**
+     * Execute a callback within Magento store frontend emulation and clean mapper caches around each pass.
+     *
+     * @template T
+     * @param int|null $storeId
+     * @param callable $callback
+     * @phpstan-param callable(int|null): T $callback
+     * @return mixed
+     * @phpstan-return T
+     */
+    private function runInStoreEmulation(?int $storeId, callable $callback): mixed
+    {
+        $this->mapper->resetRuntimeCache();
+
+        if ($this->appEmulation === null || $storeId === null || $storeId <= 0) {
+            return $callback(null);
+        }
+
+        $this->ensureAreaCodeInitialized();
+        $this->appEmulation->startEnvironmentEmulation($storeId, Area::AREA_FRONTEND, true);
+        try {
+            return $callback($storeId);
+        } finally {
+            $this->appEmulation->stopEnvironmentEmulation();
+            $this->mapper->resetRuntimeCache();
+        }
+    }
+
+    /**
+     * Ensure Magento application area code is initialized before store emulation runs in CLI or queue workers.
+     *
+     * @return void
+     */
+    private function ensureAreaCodeInitialized(): void
+    {
+        if ($this->appState === null) {
+            return;
+        }
+
+        try {
+            $this->appState->getAreaCode();
+        } catch (LocalizedException) {
+            $this->appState->setAreaCode(Area::AREA_CRONTAB);
+        }
+    }
+
+    /**
+     * Determine whether any resolved partition maps to an active numeric store ID.
+     *
+     * @param array $partitions
+     * @phpstan-param list<array{code: string, id: int|null, collection: string}> $partitions
+     * @return bool
+     */
+    private function hasEmulatableStore(array $partitions): bool
+    {
+        foreach ($partitions as $partition) {
+            if ($partition['id'] !== null && $partition['id'] > 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Locate the primary partition index ("default" store view if present, otherwise first partition).
+     *
+     * @param array $partitions
+     * @phpstan-param list<array{code: string, id: int|null, collection: string}> $partitions
+     * @return int
+     */
+    private function findPrimaryPartitionIndex(array $partitions): int
+    {
+        foreach ($partitions as $idx => $partition) {
+            if ($partition['code'] === 'default') {
+                return $idx;
+            }
+        }
+
+        return 0;
     }
 
     /**
@@ -364,13 +592,21 @@ class IndexerService
      *
      * @param string $mainTarget
      * @param list<string> $storeTargets
+     * @param int|null $storeId
      * @return array{total: int, indexed: int, failed: int}
      */
-    private function indexFullCatalogIntoTargets(string $mainTarget, array $storeTargets): array
-    {
+    private function indexFullCatalogIntoTargets(
+        string $mainTarget,
+        array $storeTargets,
+        ?int $storeId = null
+    ): array {
         $batchSize = $this->config->getBatchSize();
+        $websiteId = $this->resolveCurrentWebsiteId($storeId);
 
         $collection = $this->productCollectionFactory->create();
+        if ($storeId !== null && $storeId > 0) {
+            $collection->addStoreFilter($storeId);
+        }
         $collection->addAttributeToSelect('*')
             ->addAttributeToFilter('status', ['eq' => Status::STATUS_ENABLED])
             ->addAttributeToFilter('visibility', ['in' => [
@@ -378,6 +614,8 @@ class IndexerService
                 Visibility::VISIBILITY_IN_CATALOG,
                 Visibility::VISIBILITY_IN_SEARCH
             ]])
+            ->addAttributeToSort('entity_id', 'ASC')
+            ->setFlag('has_stock_status_filter', true)
             ->setPageSize($batchSize);
 
         $totalProducts = (int) $collection->getSize();
@@ -388,12 +626,34 @@ class IndexerService
 
         for ($currentPage = 1; $currentPage <= $pages; $currentPage++) {
             $collection->setCurPage($currentPage)
+                ->load()
                 ->addMediaGalleryData()
                 ->addTierPriceData()
-                ->load();
+                ->addCategoryIds();
+
+            $pageProducts = [];
+            $pageProductIds = [];
+            $pageSkus = [];
+            $pageIdToSku = [];
+            foreach ($collection as $product) {
+                $pageProducts[] = $product;
+                $pid = (int) $product->getId();
+                $sku = (string) $product->getSku();
+                if ($pid > 0) {
+                    $pageProductIds[] = $pid;
+                    if ($sku !== '') {
+                        $pageSkus[] = $sku;
+                        $pageIdToSku[$pid] = $sku;
+                    }
+                }
+            }
+
+            if ($pageProductIds !== [] || $pageSkus !== []) {
+                $this->mapper->prefetchForProducts($pageProductIds, $websiteId, $pageSkus, $pageIdToSku);
+            }
 
             $batch = [];
-            foreach ($collection as $product) {
+            foreach ($pageProducts as $product) {
                 try {
                     $batch[] = $this->mapper->map($product);
                 } catch (\Throwable $e) {
@@ -416,7 +676,16 @@ class IndexerService
                 }
             }
 
+            unset($pageProducts, $batch);
             $collection->clear();
+            $collection->setFlag('media_gallery_added', false);
+            $collection->setFlag('tier_price_added', false);
+            $collection->setFlag('category_ids_added', false);
+            $this->mapper->resetBatchCaches();
+
+            if ($currentPage % 10 === 0) {
+                gc_collect_cycles();
+            }
         }
 
         return [
@@ -427,20 +696,49 @@ class IndexerService
     }
 
     /**
+     * Resolve website ID from explicit store ID or current StoreManager context, falling back to 1.
+     *
+     * @param int|null $storeId
+     * @return int
+     */
+    private function resolveCurrentWebsiteId(?int $storeId = null): int
+    {
+        try {
+            $store = ($storeId !== null && $storeId > 0)
+                ? $this->storeManager->getStore($storeId)
+                : $this->storeManager->getStore();
+            $websiteId = (int) $store->getWebsiteId();
+            return $websiteId > 0 ? $websiteId : 1;
+        } catch (\Throwable $e) {
+            $this->logger->debug(
+                '[MageCopilot_EdgeSync] Falling back to website ID 1: ' . $e->getMessage()
+            );
+            return 1;
+        }
+    }
+
+    /**
      * Catch up product mutations, failures, and deletions that occurred during Blue-Green rebuild.
      *
      * @param string $startedAtDb
      * @param int|null $startClVersionId
-     * @param list<string> $physicalTargets
-     * @return array{indexed: int, deleted: int, failed: int}
+     * @param string $mainCollection
+     * @param array $partitions
+     * @param array $targetMap
+     * @phpstan-param list<array{code: string, id: int|null, collection: string}> $partitions
+     * @phpstan-param array<string, string> $targetMap
+     * @return array
+     * @phpstan-return array{indexed: int, deleted: int, failed: int}
      */
     private function catchUpDeltasDuringRebuild(
         string $startedAtDb,
         ?int $startClVersionId,
-        array $physicalTargets
+        string $mainCollection,
+        array $partitions,
+        array $targetMap
     ): array {
         $deltaIds = $this->collectDeltaProductIdsSince($startedAtDb, $startClVersionId);
-        if ($deltaIds === [] || $physicalTargets === []) {
+        if ($deltaIds === [] || $targetMap === []) {
             return ['indexed' => 0, 'deleted' => 0, 'failed' => 0];
         }
 
@@ -453,7 +751,7 @@ class IndexerService
             $startedAtDb
         ));
 
-        return $this->syncIdsIntoCollections($candidateIds, $physicalTargets);
+        return $this->syncPartitionsCandidateIds($candidateIds, $mainCollection, $partitions, $targetMap);
     }
 
     /**
@@ -668,17 +966,82 @@ class IndexerService
         $candidateIds = array_values(array_unique(array_merge($numericIds, $parentIds)));
 
         $collectionName = $this->config->getCollectionName();
-        $this->ensureCollection(false, $collectionName);
-
-        $targetCollections = $this->resolveTargetStoreNames($targetStore);
-        foreach ($targetCollections as $col) {
-            $this->ensureCollection(false, $col);
+        $includeMain = $this->shouldIncludeMainCollection($targetStore);
+        $targetMap = [];
+        if ($includeMain) {
+            $this->ensureCollection(false, $collectionName);
+            $targetMap[$collectionName] = $collectionName;
         }
 
-        return $this->syncIdsIntoCollections(
-            $candidateIds,
-            array_merge([$collectionName], $targetCollections)
-        );
+        $partitions = $this->resolveStorePartitions($targetStore);
+        foreach ($partitions as $partition) {
+            $col = $partition['collection'];
+            $this->ensureCollection(false, $col);
+            $targetMap[$col] = $col;
+        }
+
+        return $this->syncPartitionsCandidateIds($candidateIds, $collectionName, $partitions, $targetMap);
+    }
+
+    /**
+     * Synchronize specific candidate IDs across target store partitions, using store emulation when wired.
+     *
+     * @param int[] $candidateIds
+     * @param string $mainCollection
+     * @param array $partitions
+     * @param array $targetMap
+     * @phpstan-param list<int> $candidateIds
+     * @phpstan-param list<array{code: string, id: int|null, collection: string}> $partitions
+     * @phpstan-param array<string, string> $targetMap
+     * @return array
+     * @phpstan-return array{indexed: int, deleted: int, failed: int}
+     */
+    private function syncPartitionsCandidateIds(
+        array $candidateIds,
+        string $mainCollection,
+        array $partitions,
+        array $targetMap
+    ): array {
+        $hasMainTarget = isset($targetMap[$mainCollection]);
+
+        if ($this->appEmulation === null || !$this->hasEmulatableStore($partitions)) {
+            $orderedTargets = $hasMainTarget ? [$targetMap[$mainCollection]] : [];
+            foreach ($partitions as $partition) {
+                $orderedTargets[] = $targetMap[$partition['collection']];
+            }
+
+            return $this->syncIdsIntoCollections($candidateIds, $orderedTargets);
+        }
+
+        $primaryIndex = $this->findPrimaryPartitionIndex($partitions);
+        $primaryStats = ['indexed' => 0, 'deleted' => 0, 'failed' => 0];
+        $extraFailures = 0;
+
+        foreach ($partitions as $idx => $partition) {
+            $isPrimary = ($idx === $primaryIndex);
+            $partitionTargets = ($isPrimary && $hasMainTarget)
+                ? [$targetMap[$mainCollection], $targetMap[$partition['collection']]]
+                : [$targetMap[$partition['collection']]];
+
+            $storeStats = $this->runInStoreEmulation(
+                $partition['id'],
+                fn(?int $emulatedStoreId): array => $this->syncIdsIntoCollections(
+                    $candidateIds,
+                    $partitionTargets,
+                    $emulatedStoreId
+                )
+            );
+
+            if ($isPrimary) {
+                $primaryStats = $storeStats;
+            } else {
+                $extraFailures += $storeStats['failed'];
+            }
+        }
+
+        $primaryStats['failed'] += $extraFailures;
+
+        return $primaryStats;
     }
 
     /**
@@ -686,10 +1049,14 @@ class IndexerService
      *
      * @param list<int> $candidateIds
      * @param list<string> $targetCollections Primary collection first, followed by store partitions
+     * @param int|null $storeId
      * @return array{indexed: int, deleted: int, failed: int}
      */
-    private function syncIdsIntoCollections(array $candidateIds, array $targetCollections): array
-    {
+    private function syncIdsIntoCollections(
+        array $candidateIds,
+        array $targetCollections,
+        ?int $storeId = null
+    ): array {
         if ($candidateIds === [] || $targetCollections === []) {
             return ['indexed' => 0, 'deleted' => 0, 'failed' => 0];
         }
@@ -697,6 +1064,7 @@ class IndexerService
         $primaryCollection = $targetCollections[0];
         $secondaryCollections = array_slice($targetCollections, 1);
         $chunkSize = max(1, $this->config->getBatchSize());
+        $websiteId = $this->resolveCurrentWebsiteId($storeId);
 
         $indexedCount = 0;
         $deletedCount = 0;
@@ -705,6 +1073,9 @@ class IndexerService
 
         foreach (array_chunk($candidateIds, $chunkSize) as $idChunk) {
             $collection = $this->productCollectionFactory->create();
+            if ($storeId !== null && $storeId > 0) {
+                $collection->addStoreFilter($storeId);
+            }
             $collection->addAttributeToSelect('*');
             $collection->addFieldToFilter('entity_id', ['in' => $idChunk]);
             $collection->addAttributeToFilter('status', ['eq' => Status::STATUS_ENABLED]);
@@ -713,13 +1084,37 @@ class IndexerService
                 Visibility::VISIBILITY_IN_CATALOG,
                 Visibility::VISIBILITY_IN_SEARCH
             ]]);
-            $collection->addMediaGalleryData();
-            $collection->addTierPriceData();
+            $collection->setFlag('has_stock_status_filter', true);
+            $collection->load()
+                ->addMediaGalleryData()
+                ->addTierPriceData()
+                ->addCategoryIds();
+
+            $chunkProducts = [];
+            $chunkProductIds = [];
+            $chunkSkus = [];
+            $chunkIdToSku = [];
+            foreach ($collection as $product) {
+                $chunkProducts[] = $product;
+                $pid = (int) $product->getId();
+                $sku = (string) $product->getSku();
+                if ($pid > 0) {
+                    $chunkProductIds[] = $pid;
+                    if ($sku !== '') {
+                        $chunkSkus[] = $sku;
+                        $chunkIdToSku[$pid] = $sku;
+                    }
+                }
+            }
+
+            if ($chunkProductIds !== [] || $chunkSkus !== []) {
+                $this->mapper->prefetchForProducts($chunkProductIds, $websiteId, $chunkSkus, $chunkIdToSku);
+            }
 
             $batch = [];
             $foundActiveIds = [];
 
-            foreach ($collection as $product) {
+            foreach ($chunkProducts as $product) {
                 try {
                     $batch[] = $this->mapper->map($product);
                     $foundActiveIds[] = (int) $product->getId();
@@ -752,6 +1147,10 @@ class IndexerService
                 $deletedCount++;
                 $purgedIds[] = $delId;
             }
+
+            unset($chunkProducts, $batch);
+            $collection->clear();
+            $this->mapper->resetBatchCaches();
         }
 
         if ($deletedCount > 0) {

@@ -71,12 +71,20 @@ class IndexCommand extends Command
 
         try {
             $stats = $this->indexerService->reindexAll($recreate, $targetStore);
+            $docsPerSec = $stats['duration_seconds'] > 0
+                ? round($stats['indexed'] / $stats['duration_seconds'], 1)
+                : 0.0;
             $output->writeln(sprintf(
-                '<info>[OK] Indexation complete! Total: %d, Indexed: %d, Failed: %d in %s seconds.</info>',
+                '<info>[OK] Indexation complete! Total: %d, Indexed: %d, Failed: %d '
+                . 'in %s seconds (%s docs/sec, alias_swap_ms=%s, cleanup_ms=%s, peak_memory_mb=%s).</info>',
                 $stats['total'],
                 $stats['indexed'],
                 $stats['failed'],
-                $stats['duration_seconds']
+                (string) $stats['duration_seconds'],
+                (string) $docsPerSec,
+                (string) $stats['alias_swap_ms'],
+                (string) $stats['cleanup_ms'],
+                (string) $stats['peak_memory_mb']
             ));
             return Command::SUCCESS;
         } catch (\Throwable $e) {

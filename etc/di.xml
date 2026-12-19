@@ -19,6 +19,8 @@
         <arguments>
             <argument name="resourceConnection" xsi:type="object">Magento\Framework\App\ResourceConnection</argument>
             <argument name="lockManager" xsi:type="object">Magento\Framework\Lock\LockManagerInterface</argument>
+            <argument name="appEmulation" xsi:type="object">Magento\Store\Model\App\Emulation</argument>
+            <argument name="appState" xsi:type="object">Magento\Framework\App\State</argument>
         </arguments>
     </type>
 

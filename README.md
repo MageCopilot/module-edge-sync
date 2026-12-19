@@ -162,6 +162,12 @@ bin/magento magecopilot:test:stock-sync SKU-001 --direct
 bin/magento magecopilot:seed:catalog --count 50
 ```
 
+## Performance Benchmarks (Synthetic vs. Full Magento EAV/MSI)
+
+- **Synthetic Typesense HTTP Ingestion (`benchmarks/catalog-seeder.php`):** Generates and bulk-imports 50,000 pre-built JSON documents directly into Typesense in **< 15 seconds** (**> 4,000 docs/sec**), measuring pure Typesense write throughput without Magento DB reads.
+- **Full Magento PHP/MariaDB Blue-Green Rebuild (`benchmarks/magento-reindex-benchmark.sh`):** Executes `bin/magento magecopilot:typesense:index --recreate` against real MariaDB EAV, category, catalog rule, review, and MSI tables while probing Typesense concurrently.
+  - Measured on local Docker (`mageos-phpfpm-1`, PHP 8.4 + MariaDB 11.4 + Typesense 30.2): **40,067 active SKUs** (`0` failed) in **487.52s** (**82.2 SKUs/sec** under 4 concurrent search workers), **228 MB** peak PHP RAM (`memory_get_peak_usage(true)`), **21.37 ms** atomic alias cutover (`alias_swap_ms`), **11,618.07 ms** superseded physical collection cleanup (`cleanup_ms`), and **28,089 / 28,089 HTTP 200 (0 errors)** on concurrent search probes.
+
 ## Testing
 
 Run unit tests via PHPUnit:

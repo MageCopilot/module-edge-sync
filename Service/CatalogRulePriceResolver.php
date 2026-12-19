@@ -84,6 +84,100 @@ class CatalogRulePriceResolver
     }
 
     /**
+     * Batch-prefetch active catalog rule prices for multiple products and customer groups.
+     *
+     * @param array<int|string> $productIds
+     * @param int $websiteId
+     * @param array<int|string> $customerGroupIds
+     * @param string|null $ruleDate YYYY-MM-DD format (defaults to current store date)
+     * @return void
+     */
+    public function prefetchRulePrices(
+        array $productIds,
+        int $websiteId,
+        array $customerGroupIds,
+        ?string $ruleDate = null
+    ): void {
+        $cleanProductIds = array_values(array_unique(array_filter(
+            array_map('intval', $productIds),
+            static fn(int $id): bool => $id > 0
+        )));
+        $cleanGroupIds = array_values(array_unique(array_filter(
+            array_map('intval', $customerGroupIds),
+            static fn(int $id): bool => $id >= 0
+        )));
+
+        if ($cleanProductIds === [] || $cleanGroupIds === []) {
+            return;
+        }
+
+        if ($ruleDate === null) {
+            $ruleDate = $this->timezone->date()->format('Y-m-d');
+        }
+
+        $missingProductIds = [];
+        foreach ($cleanProductIds as $productId) {
+            $hasMissingGroup = false;
+            foreach ($cleanGroupIds as $groupId) {
+                $cacheKey = "{$productId}_{$websiteId}_{$groupId}_{$ruleDate}";
+                if (!array_key_exists($cacheKey, $this->priceCache)) {
+                    $this->priceCache[$cacheKey] = null;
+                    $hasMissingGroup = true;
+                }
+            }
+            if ($hasMissingGroup) {
+                $missingProductIds[] = $productId;
+            }
+        }
+
+        if ($missingProductIds === []) {
+            return;
+        }
+
+        try {
+            $connection = $this->resourceConnection->getConnection();
+            $tableName = $this->resourceConnection->getTableName(self::TABLE_NAME);
+
+            $select = $connection->select()
+                ->from(
+                    $tableName,
+                    [
+                        'product_id',
+                        'customer_group_id',
+                        'min_rule_price' => new \Zend_Db_Expr('MIN(rule_price)'),
+                    ]
+                )
+                ->where('product_id IN (?)', $missingProductIds)
+                ->where('website_id = ?', $websiteId)
+                ->where('customer_group_id IN (?)', $cleanGroupIds)
+                ->where('rule_date = ?', $ruleDate)
+                ->group(['product_id', 'customer_group_id']);
+
+            $rows = $connection->fetchAll($select);
+            foreach ($rows as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                if (isset($row['product_id'], $row['customer_group_id']) && is_numeric($row['min_rule_price'])) {
+                    $pid = (int) $row['product_id'];
+                    $gid = (int) $row['customer_group_id'];
+                    $cacheKey = "{$pid}_{$websiteId}_{$gid}_{$ruleDate}";
+                    $this->priceCache[$cacheKey] = (float) $row['min_rule_price'];
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                '[MageCopilot_EdgeSync] Failed batch-prefetching catalog rule prices: ' . $e->getMessage(),
+                [
+                    'product_count' => count($missingProductIds),
+                    'website_id' => $websiteId,
+                    'group_count' => count($cleanGroupIds),
+                ]
+            );
+        }
+    }
+
+    /**
      * Reset in-memory rule price cache between independent delta batches in long-running consumers.
      */
     public function clearCache(): void

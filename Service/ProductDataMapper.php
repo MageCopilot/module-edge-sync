@@ -42,6 +42,21 @@ class ProductDataMapper
     /** @var int[]|null */
     private ?array $customerGroupIdsCache = null;
 
+    /** @var array<int, array{rating_summary: float, reviews_count: int}> */
+    private array $reviewSummaryCache = [];
+
+    /** @var array<int, array{cross_sell_skus: list<string>, up_sell_skus: list<string>}> */
+    private array $linkedProductsCache = [];
+
+    /** @var array<int, int> */
+    private array $websiteStockIdCache = [];
+
+    /** @var array<string, array{0: bool, 1: float}> */
+    private array $stockCache = [];
+
+    /** @var float|null */
+    private ?float $defaultMinQtyCache = null;
+
     public function __construct(
         private CategoryCollectionFactory $categoryCollectionFactory,
         private StockRegistryInterface $stockRegistry,
@@ -61,15 +76,106 @@ class ProductDataMapper
     }
 
     /**
-     * Clear per-batch in-memory caches so long-running consumers observe category and rule updates.
+     * Batch-prefetch catalog rule prices, review summaries, linked products, and stock for a page of products.
+     *
+     * @param array $productIds
+     * @param int $websiteId
+     * @param array $skus
+     * @param array $idToSku
+     * @phpstan-param array<int|string> $productIds
+     * @phpstan-param array<int|string> $skus
+     * @phpstan-param array<int, string> $idToSku
+     * @return void
+     */
+    public function prefetchForProducts(
+        array $productIds,
+        int $websiteId = 1,
+        array $skus = [],
+        array $idToSku = []
+    ): void {
+        $cleanIds = array_values(array_unique(array_filter(
+            array_map('intval', $productIds),
+            static fn(int $id): bool => $id > 0
+        )));
+
+        if ($cleanIds !== []) {
+            if ($this->catalogRulePriceResolver !== null) {
+                $groupIds = $this->getAvailableCustomerGroupIds();
+                $this->catalogRulePriceResolver->prefetchRulePrices($cleanIds, $websiteId, $groupIds);
+            }
+
+            $this->prefetchReviewSummaries($cleanIds);
+            $this->prefetchLinkedProducts($cleanIds);
+        }
+
+        if ($skus !== [] || $idToSku !== []) {
+            $targetSkus = $skus !== [] ? $skus : array_values($idToSku);
+            $this->prefetchStockForSkus($targetSkus, $websiteId, $idToSku);
+        }
+    }
+
+    /**
+     * Clear per-page/per-batch in-memory caches whose size scales with the product catalog.
+     *
+     * Preserves small, stable caches (categories, swatches, attribute IDs, customer groups, media base URL)
+     * across pages during a full catalog rebuild.
+     *
+     * @return void
+     */
+    public function resetBatchCaches(): void
+    {
+        $this->productNameCache = [];
+        $this->reviewSummaryCache = [];
+        $this->linkedProductsCache = [];
+        $this->stockCache = [];
+        $this->catalogRulePriceResolver?->clearCache();
+    }
+
+    /**
+     * Clear all runtime in-memory caches so long-running consumers observe category and rule updates.
+     *
+     * @return void
      */
     public function resetRuntimeCache(): void
     {
+        $this->resetBatchCaches();
         $this->categoryCache = [];
         $this->swatchCache = [];
-        $this->productNameCache = [];
         $this->customerGroupIdsCache = null;
-        $this->catalogRulePriceResolver?->clearCache();
+        $this->websiteStockIdCache = [];
+        $this->defaultMinQtyCache = null;
+        $this->mediaBaseUrl = null;
+    }
+
+    /**
+     * Resolve the active store ID from StoreManager with safe fallback to store ID 1.
+     *
+     * @return int
+     */
+    private function resolveCurrentStoreId(): int
+    {
+        try {
+            $storeId = (int) $this->storeManager->getStore()->getId();
+            if ($storeId > 0) {
+                return $storeId;
+            }
+        } catch (\Throwable $e) {
+            $this->logger->debug(
+                '[MageCopilot_EdgeSync] Falling back to store ID 1: ' . $e->getMessage()
+            );
+        }
+
+        return 1;
+    }
+
+    /**
+     * Build ordered list of global (0) + active store ID for EAV/review/swatch fallback queries.
+     *
+     * @return list<int>
+     */
+    private function resolveScopedStoreIds(): array
+    {
+        return array_values(array_unique([0, $this->resolveCurrentStoreId()]));
     }
 
     /**
@@ -137,8 +243,15 @@ class ProductDataMapper
             }
         }
 
-        // Stock & Inventory (MSI with fallback)
-        [$isInStock, $qty] = $this->resolveStock($sku, (int)$product->getId(), $websiteId);
+        // Stock & Inventory (deferred for composites because child items determine parent stock)
+        $isComposite = in_array(
+            $typeId,
+            [ConfigurableType::TYPE_CODE, BundleType::TYPE_CODE, GroupedType::TYPE_CODE, 'grouped'],
+            true
+        );
+        [$isInStock, $qty] = $isComposite
+            ? [false, 0.0]
+            : $this->resolveStock($sku, (int) $product->getId(), $websiteId);
 
         // Images
         $mainImage = $product->getImage();
@@ -194,6 +307,8 @@ class ProductDataMapper
                 $maxPrice = $configData['max_price'];
                 $isInStock = $configData['is_in_stock'];
                 $qty = $configData['salable_qty'];
+            } else {
+                [$isInStock, $qty] = $this->resolveStock($sku, (int) $product->getId(), $websiteId);
             }
         } elseif ($typeId === BundleType::TYPE_CODE) {
             $bundleData = $this->resolveBundleData($product, $websiteId, $imageUrl);
@@ -207,6 +322,8 @@ class ProductDataMapper
                 }
                 $minPrice = $bundleData['min_price'];
                 $maxPrice = $bundleData['max_price'];
+            } else {
+                [$isInStock, $qty] = $this->resolveStock($sku, (int) $product->getId(), $websiteId);
             }
         } elseif ($typeId === GroupedType::TYPE_CODE || $typeId === 'grouped') {
             $groupedData = $this->resolveGroupedData($product, $websiteId, $imageUrl);
@@ -220,6 +337,8 @@ class ProductDataMapper
                 }
                 $minPrice = $groupedData['min_price'];
                 $maxPrice = $groupedData['max_price'];
+            } else {
+                [$isInStock, $qty] = $this->resolveStock($sku, (int) $product->getId(), $websiteId);
             }
         }
 
@@ -407,6 +526,30 @@ class ProductDataMapper
             }
 
             $usedProducts = $typeInstance->getUsedProducts($product);
+            if (!empty($usedProducts)) {
+                $childIds = [];
+                $childIdToSku = [];
+                foreach ($usedProducts as $usedChild) {
+                    $usedChildId = (int) $usedChild->getId();
+                    $usedChildSku = (string) $usedChild->getSku();
+                    if ($usedChildId > 0) {
+                        $childIds[] = $usedChildId;
+                        if ($usedChildSku !== '') {
+                            $childIdToSku[$usedChildId] = $usedChildSku;
+                        }
+                    }
+                }
+                if ($this->catalogRulePriceResolver !== null && $childIds !== []) {
+                    $this->catalogRulePriceResolver->prefetchRulePrices(
+                        $childIds,
+                        $websiteId,
+                        $this->getAvailableCustomerGroupIds()
+                    );
+                }
+                if ($childIdToSku !== []) {
+                    $this->prefetchStockForSkus(array_values($childIdToSku), $websiteId, $childIdToSku);
+                }
+            }
             $variants = [];
             $hasSalableStock = false;
             $totalSalableQty = 0.0;
@@ -566,6 +709,18 @@ class ProductDataMapper
                 return null;
             }
 
+            $bundleChildIdToSku = [];
+            foreach ($rows as $row) {
+                $cid = (int) ($row['product_id'] ?? 0);
+                $csku = (string) ($row['sku'] ?? '');
+                if ($cid > 0 && $csku !== '') {
+                    $bundleChildIdToSku[$cid] = $csku;
+                }
+            }
+            if ($bundleChildIdToSku !== []) {
+                $this->prefetchStockForSkus(array_values($bundleChildIdToSku), $websiteId, $bundleChildIdToSku);
+            }
+
             $optionsMap = [];
             $requiredOptionsSalable = []; // optId => bool
             $optionMaxUnits = []; // optId => float
@@ -698,6 +853,18 @@ class ProductDataMapper
                 return null;
             }
 
+            $groupedChildIdToSku = [];
+            foreach ($rows as $row) {
+                $cid = (int) ($row['linked_product_id'] ?? 0);
+                $csku = (string) ($row['sku'] ?? '');
+                if ($cid > 0 && $csku !== '') {
+                    $groupedChildIdToSku[$cid] = $csku;
+                }
+            }
+            if ($groupedChildIdToSku !== []) {
+                $this->prefetchStockForSkus(array_values($groupedChildIdToSku), $websiteId, $groupedChildIdToSku);
+            }
+
             $groupedItems = [];
             $hasSalableStock = false;
             $totalSalableQty = 0.0;
@@ -758,11 +925,76 @@ class ProductDataMapper
     }
 
     /**
+     * Batch-prefetch cross-sell and up-sell linked SKUs for a page of product IDs.
+     *
+     * @param list<int> $productIds
+     * @return void
+     */
+    private function prefetchLinkedProducts(array $productIds): void
+    {
+        $missingIds = [];
+        foreach ($productIds as $pid) {
+            if (!array_key_exists($pid, $this->linkedProductsCache)) {
+                $this->linkedProductsCache[$pid] = [
+                    'cross_sell_skus' => [],
+                    'up_sell_skus' => [],
+                ];
+                $missingIds[] = $pid;
+            }
+        }
+
+        if ($missingIds === [] || $this->resourceConnection === null) {
+            return;
+        }
+
+        try {
+            $conn = $this->resourceConnection->getConnection();
+            $linkTable = $this->resourceConnection->getTableName('catalog_product_link');
+            $entityTable = $this->resourceConnection->getTableName('catalog_product_entity');
+
+            $select = $conn->select()
+                ->from(['l' => $linkTable], ['product_id', 'link_type_id'])
+                ->join(['p' => $entityTable], 'l.linked_product_id = p.entity_id', ['sku'])
+                ->where('l.product_id IN (?)', $missingIds)
+                ->where('l.link_type_id IN (?)', [4, 5]);
+
+            $rows = $conn->fetchAll($select);
+            foreach ($rows as $row) {
+                if (!is_array($row) || !isset($row['product_id'], $row['link_type_id'], $row['sku'])) {
+                    continue;
+                }
+                $pid = (int) $row['product_id'];
+                $sku = (string) $row['sku'];
+                if ($pid <= 0 || $sku === '') {
+                    continue;
+                }
+                $linkType = (int) $row['link_type_id'];
+                if ($linkType === 5 && !in_array($sku, $this->linkedProductsCache[$pid]['cross_sell_skus'], true)) {
+                    $this->linkedProductsCache[$pid]['cross_sell_skus'][] = $sku;
+                } elseif ($linkType === 4 && !in_array($sku, $this->linkedProductsCache[$pid]['up_sell_skus'], true)) {
+                    $this->linkedProductsCache[$pid]['up_sell_skus'][] = $sku;
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                '[MageCopilot_EdgeSync] Failed batch-prefetching linked products: ' . $e->getMessage()
+            );
+        }
+    }
+
+    /**
+     * Resolve cross-sell and up-sell linked SKUs for a product using batch cache when available.
+     *
      * @param Product $product
      * @return array{cross_sell_skus: list<string>, up_sell_skus: list<string>}
      */
     private function resolveLinkedProducts(Product $product): array
     {
+        $productId = (int) $product->getId();
+        if (array_key_exists($productId, $this->linkedProductsCache)) {
+            return $this->linkedProductsCache[$productId];
+        }
+
         $crossSellSkus = [];
         $upSellSkus = [];
 
@@ -772,8 +1004,6 @@ class ProductDataMapper
 
         try {
             $conn = $this->resourceConnection->getConnection();
-            $productId = (int) $product->getId();
-
             $linkTable = $this->resourceConnection->getTableName('catalog_product_link');
             $entityTable = $this->resourceConnection->getTableName('catalog_product_entity');
 
@@ -791,8 +1021,11 @@ class ProductDataMapper
                     $upSellSkus[] = (string) $row['sku'];
                 }
             }
-        } catch (\Throwable) {
-            // fallback
+        } catch (\Throwable $e) {
+            $this->logger->debug(
+                '[MageCopilot_EdgeSync] Failed resolving linked products for ID ' . $productId . ': '
+                . $e->getMessage()
+            );
         }
 
         return [
@@ -818,6 +1051,7 @@ class ProductDataMapper
                 $select = $conn->select()
                     ->from($tableName, ['value', 'type'])
                     ->where('option_id = ?', $optionId)
+                    ->where('store_id IN (?)', $this->resolveScopedStoreIds())
                     ->order('store_id DESC')
                     ->limit(1);
                 $row = $conn->fetchRow($select);
@@ -935,6 +1169,7 @@ class ProductDataMapper
                 ->from($table, ['value'])
                 ->where('entity_id = ?', $productId)
                 ->where('attribute_id = ?', $attrId)
+                ->where('store_id IN (?)', $this->resolveScopedStoreIds())
                 ->order('store_id DESC')
                 ->limit(1);
             $val = $conn->fetchOne($select);
@@ -961,6 +1196,7 @@ class ProductDataMapper
                 ->from($table, ['value'])
                 ->where('entity_id = ?', $productId)
                 ->where('attribute_id = ?', $attrId)
+                ->where('store_id IN (?)', $this->resolveScopedStoreIds())
                 ->order('store_id DESC')
                 ->limit(1);
             $val = $conn->fetchOne($select);
@@ -1069,15 +1305,63 @@ class ProductDataMapper
     }
 
     /**
-     * Resolve stock availability and quantity using MSI StockResolver with legacy fallback.
+     * Batch-prefetch stock status and salable quantities for a page or composite children.
      *
-     * @param string $sku
-     * @param int $productId
+     * @param array $skus
      * @param int $websiteId
-     * @return array{0: bool, 1: float}
+     * @param array $idToSku
+     * @phpstan-param array<int|string> $skus
+     * @phpstan-param array<int, string> $idToSku
+     * @return void
      */
-    private function resolveStock(string $sku, int $productId, int $websiteId = 1): array
+    public function prefetchStockForSkus(
+        array $skus,
+        int $websiteId = 1,
+        array $idToSku = []
+    ): void {
+        if ($this->resourceConnection === null) {
+            return;
+        }
+
+        $missingSkus = [];
+        foreach ($skus as $rawSku) {
+            $sku = trim((string) $rawSku);
+            if ($sku === '') {
+                continue;
+            }
+            $cacheKey = "{$websiteId}:{$sku}";
+            if (!array_key_exists($cacheKey, $this->stockCache)) {
+                $missingSkus[$sku] = $sku;
+            }
+        }
+        $missingSkuList = array_values($missingSkus);
+        if ($missingSkuList === []) {
+            return;
+        }
+
+        if ($this->isSalable !== null && $this->salableQty !== null) {
+            if ($this->prefetchStockFromMsiTables($missingSkuList, $websiteId)) {
+                return;
+            }
+        }
+
+        if ($idToSku !== []) {
+            $this->prefetchStockFromLegacyTable($idToSku, $websiteId);
+        }
+    }
+
+    /**
+     * Resolve and cache the MSI stock ID assigned to a website.
+     *
+     * @param int $websiteId
+     * @return int
+     */
+    private function resolveStockIdForWebsite(int $websiteId): int
     {
+        if (isset($this->websiteStockIdCache[$websiteId])) {
+            return $this->websiteStockIdCache[$websiteId];
+        }
+
         $stockId = 1;
         if ($this->stockResolver !== null) {
             try {
@@ -1088,18 +1372,298 @@ class ProductDataMapper
                     $websiteCode
                 );
                 $stockId = (int) $stock->getStockId();
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                $this->logger->debug(sprintf(
+                    '[MageCopilot_EdgeSync] Falling back to stock ID 1 for website %d: %s',
+                    $websiteId,
+                    $e->getMessage()
+                ));
                 $stockId = 1;
             }
         }
+
+        $this->websiteStockIdCache[$websiteId] = $stockId;
+
+        return $stockId;
+    }
+
+    /**
+     * Populate stockCache from MSI inventory_stock_{stock_id}, inventory_reservation, and min_qty thresholds.
+     *
+     * Applies exact MSI salable calculation (quantity + net reservations - min_qty). When is_salable is true
+     * despite net salable_qty <= 0 (e.g. backorders or manage_stock=0), the SKU is left uncached so
+     * resolveStock() delegates to the authoritative Magento MSI interfaces.
+     *
+     * @param list<string> $skus
+     * @param int $websiteId
+     * @return bool True if the MSI index table handled the batch
+     */
+    private function prefetchStockFromMsiTables(array $skus, int $websiteId): bool
+    {
+        if ($this->resourceConnection === null) {
+            return false;
+        }
+
+        $stockId = $this->resolveStockIdForWebsite($websiteId);
+
+        try {
+            $connection = $this->resourceConnection->getConnection();
+            $stockTable = $this->resourceConnection->getTableName('inventory_stock_' . $stockId);
+            if (!$connection->isTableExists($stockTable)) {
+                return false;
+            }
+
+            $stockSelect = $connection->select()
+                ->from($stockTable, ['sku', 'quantity', 'is_salable'])
+                ->where('sku IN (?)', $skus);
+            $stockRows = $connection->fetchAll($stockSelect);
+
+            $reservationsBySku = [];
+            $reservationTable = $this->resourceConnection->getTableName('inventory_reservation');
+            if ($connection->isTableExists($reservationTable)) {
+                $reservationSelect = $connection->select()
+                    ->from(
+                        $reservationTable,
+                        ['sku', 'reserved_qty' => new \Zend_Db_Expr('SUM(quantity)')]
+                    )
+                    ->where('stock_id = ?', $stockId)
+                    ->where('sku IN (?)', $skus)
+                    ->group('sku');
+
+                foreach ($connection->fetchAll($reservationSelect) as $resRow) {
+                    if (is_array($resRow) && isset($resRow['sku'])) {
+                        $reservationsBySku[(string) $resRow['sku']] = (float) ($resRow['reserved_qty'] ?? 0.0);
+                    }
+                }
+            }
+
+            $globalMinQty = $this->resolveDefaultMinQty();
+            $customMinQtyBySku = $this->fetchCustomMinQtyBySku($skus, $globalMinQty);
+
+            $rowsBySku = [];
+            foreach ($stockRows as $row) {
+                if (is_array($row) && isset($row['sku'])) {
+                    $rowsBySku[(string) $row['sku']] = $row;
+                }
+            }
+
+            foreach ($skus as $sku) {
+                $cacheKey = "{$websiteId}:{$sku}";
+                if (!isset($rowsBySku[$sku])) {
+                    $this->stockCache[$cacheKey] = [false, 0.0];
+                    continue;
+                }
+
+                $rowIsSalable = (bool) ($rowsBySku[$sku]['is_salable'] ?? false);
+                $rawQty = (float) ($rowsBySku[$sku]['quantity'] ?? 0.0);
+                $reservedQty = $reservationsBySku[$sku] ?? 0.0;
+                $minQty = $customMinQtyBySku[$sku] ?? $globalMinQty;
+                $salableQty = max(0.0, $rawQty + $reservedQty - $minQty);
+
+                if (!$rowIsSalable) {
+                    $this->stockCache[$cacheKey] = [false, 0.0];
+                    continue;
+                }
+
+                // If is_salable is true despite 0 net qty, manage_stock=0 or backorders may apply;
+                // leave uncached so resolveStock() runs the authoritative MSI resolver for that rare SKU.
+                if ($salableQty > 0.0) {
+                    $this->stockCache[$cacheKey] = [true, $salableQty];
+                }
+            }
+
+            return true;
+        } catch (\Throwable $e) {
+            $this->logger->warning(sprintf(
+                '[MageCopilot_EdgeSync] Batch MSI stock prefetch failed on stock ID %d: %s',
+                $stockId,
+                $e->getMessage()
+            ));
+            return false;
+        }
+    }
+
+    /**
+     * Resolve and cache global cataloginventory default min_qty threshold (defaults to 0.0).
+     *
+     * @return float
+     */
+    private function resolveDefaultMinQty(): float
+    {
+        if ($this->defaultMinQtyCache !== null) {
+            return $this->defaultMinQtyCache;
+        }
+
+        $minQty = 0.0;
+        if ($this->resourceConnection !== null) {
+            try {
+                $connection = $this->resourceConnection->getConnection();
+                $configTable = $this->resourceConnection->getTableName('core_config_data');
+                if ($connection->isTableExists($configTable)) {
+                    $select = $connection->select()
+                        ->from($configTable, ['value'])
+                        ->where('path = ?', 'cataloginventory/item_options/min_qty')
+                        ->where('scope = ?', 'default')
+                        ->where('scope_id = ?', 0)
+                        ->limit(1);
+                    $rawValue = $connection->fetchOne($select);
+                    if (is_numeric($rawValue)) {
+                        $minQty = (float) $rawValue;
+                    }
+                }
+            } catch (\Throwable $e) {
+                $this->logger->debug(
+                    '[MageCopilot_EdgeSync] Unable to read global min_qty config: ' . $e->getMessage()
+                );
+            }
+        }
+
+        $this->defaultMinQtyCache = $minQty;
+
+        return $minQty;
+    }
+
+    /**
+     * Batch-fetch custom per-SKU min_qty overrides from cataloginventory_stock_item.
+     *
+     * @param array $skus
+     * @param float $globalMinQty
+     * @phpstan-param list<string> $skus
+     * @return array
+     * @phpstan-return array<string, float>
+     */
+    private function fetchCustomMinQtyBySku(array $skus, float $globalMinQty): array
+    {
+        if ($this->resourceConnection === null || $skus === []) {
+            return [];
+        }
+
+        try {
+            $connection = $this->resourceConnection->getConnection();
+            $stockItemTable = $this->resourceConnection->getTableName('cataloginventory_stock_item');
+            $entityTable = $this->resourceConnection->getTableName('catalog_product_entity');
+            if (!$connection->isTableExists($stockItemTable) || !$connection->isTableExists($entityTable)) {
+                return [];
+            }
+
+            $select = $connection->select()
+                ->from(['si' => $stockItemTable], ['min_qty'])
+                ->join(['p' => $entityTable], 'si.product_id = p.entity_id', ['sku'])
+                ->where('p.sku IN (?)', $skus)
+                ->where('si.use_config_min_qty = ?', 0);
+
+            if ($globalMinQty <= 0.0) {
+                $select->where('si.min_qty > ?', 0);
+            }
+
+            $overrides = [];
+            foreach ($connection->fetchAll($select) as $row) {
+                if (is_array($row) && isset($row['sku']) && is_numeric($row['min_qty'] ?? null)) {
+                    $overrides[(string) $row['sku']] = (float) $row['min_qty'];
+                }
+            }
+
+            return $overrides;
+        } catch (\Throwable $e) {
+            $this->logger->debug(
+                '[MageCopilot_EdgeSync] Custom min_qty prefetch skipped: ' . $e->getMessage()
+            );
+            return [];
+        }
+    }
+
+    /**
+     * Populate stockCache from cataloginventory_stock_status for single-source/legacy setups.
+     *
+     * @param array $idToSku
+     * @param int $websiteId
+     * @phpstan-param array<int, string> $idToSku
+     * @return void
+     */
+    private function prefetchStockFromLegacyTable(array $idToSku, int $websiteId): void
+    {
+        if ($this->resourceConnection === null || $idToSku === []) {
+            return;
+        }
+
+        $productIds = array_values(array_unique(array_filter(
+            array_map('intval', array_keys($idToSku)),
+            static fn(int $id): bool => $id > 0
+        )));
+        if ($productIds === []) {
+            return;
+        }
+
+        try {
+            $connection = $this->resourceConnection->getConnection();
+            $statusTable = $this->resourceConnection->getTableName('cataloginventory_stock_status');
+            if (!$connection->isTableExists($statusTable)) {
+                return;
+            }
+
+            $websiteIds = array_values(array_unique([0, $websiteId]));
+            $select = $connection->select()
+                ->from($statusTable, ['product_id', 'website_id', 'qty', 'stock_status'])
+                ->where('product_id IN (?)', $productIds)
+                ->where('website_id IN (?)', $websiteIds)
+                ->order('website_id ASC');
+
+            $rowsByPid = [];
+            foreach ($connection->fetchAll($select) as $row) {
+                if (is_array($row) && isset($row['product_id'])) {
+                    $rowsByPid[(int) $row['product_id']] = $row;
+                }
+            }
+
+            foreach ($idToSku as $pid => $sku) {
+                $cleanSku = trim((string) $sku);
+                if ($cleanSku === '' || !isset($rowsByPid[(int) $pid])) {
+                    continue;
+                }
+                $row = $rowsByPid[(int) $pid];
+                $isInStock = (bool) ($row['stock_status'] ?? false);
+                $qty = max(0.0, (float) ($row['qty'] ?? 0.0));
+                $cacheKey = "{$websiteId}:{$cleanSku}";
+                if (!$isInStock) {
+                    $this->stockCache[$cacheKey] = [false, 0.0];
+                } elseif ($qty > 0.0) {
+                    $this->stockCache[$cacheKey] = [true, $qty];
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                '[MageCopilot_EdgeSync] Batch legacy stock prefetch failed: ' . $e->getMessage()
+            );
+        }
+    }
+
+    /**
+     * Resolve availability and salable quantity for a SKU/product from cache or Magento resolvers.
+     *
+     * @param string $sku
+     * @param int $productId
+     * @param int $websiteId
+     * @return array{0: bool, 1: float}
+     */
+    private function resolveStock(string $sku, int $productId, int $websiteId = 1): array
+    {
+        $cacheKey = "{$websiteId}:{$sku}";
+        if (array_key_exists($cacheKey, $this->stockCache)) {
+            return $this->stockCache[$cacheKey];
+        }
+
+        $stockId = $this->resolveStockIdForWebsite($websiteId);
 
         if ($this->isSalable !== null && $this->salableQty !== null) {
             try {
                 $isAvailable = (bool) $this->isSalable->execute($sku, $stockId);
                 $qty = $isAvailable ? (float) $this->salableQty->execute($sku, $stockId) : 0.0;
-                return [$isAvailable, $qty];
+                $result = [$isAvailable, $qty];
+                $this->stockCache[$cacheKey] = $result;
+                return $result;
             } catch (\Magento\Framework\Exception\NoSuchEntityException) {
                 // If product is not linked to this MSI stock, it is out of stock
+                $this->stockCache[$cacheKey] = [false, 0.0];
                 return [false, 0.0];
             } catch (\Throwable $e) {
                 $this->logger->warning(sprintf(
@@ -1119,7 +1683,9 @@ class ProductDataMapper
             if ($manageStock) {
                 $isInStock = $isInStock && ($qty > 0);
             }
-            return [$isInStock, $qty];
+            $result = [$isInStock, $qty];
+            $this->stockCache[$cacheKey] = $result;
+            return $result;
         } catch (\Throwable) {
             return [false, 0.0];
         }
@@ -1184,6 +1750,65 @@ class ProductDataMapper
     }
 
     /**
+     * Batch-prefetch review_entity_summary rows with negative caching for a product ID page.
+     *
+     * @param list<int> $productIds
+     * @return void
+     */
+    private function prefetchReviewSummaries(array $productIds): void
+    {
+        $missingIds = [];
+        foreach ($productIds as $pid) {
+            if (!array_key_exists($pid, $this->reviewSummaryCache)) {
+                $this->reviewSummaryCache[$pid] = [
+                    'rating_summary' => 0.0,
+                    'reviews_count' => 0,
+                ];
+                $missingIds[] = $pid;
+            }
+        }
+
+        if ($missingIds === [] || $this->resourceConnection === null) {
+            return;
+        }
+
+        $storeIds = $this->resolveScopedStoreIds();
+
+        try {
+            $connection = $this->resourceConnection->getConnection();
+            $summaryTable = $this->resourceConnection->getTableName('review_entity_summary');
+
+            $select = $connection->select()
+                ->from($summaryTable, ['entity_pk_value', 'store_id', 'rating_summary', 'reviews_count'])
+                ->where('entity_pk_value IN (?)', $missingIds)
+                ->where('entity_type = ?', 1)
+                ->where('store_id IN (?)', $storeIds)
+                ->order('store_id ASC');
+
+            $rows = $connection->fetchAll($select);
+            foreach ($rows as $row) {
+                if (!is_array($row) || !isset($row['entity_pk_value'])) {
+                    continue;
+                }
+                $pid = (int) $row['entity_pk_value'];
+                if ($pid <= 0) {
+                    continue;
+                }
+                $this->reviewSummaryCache[$pid] = [
+                    'rating_summary' => (float) ($row['rating_summary'] ?? 0.0),
+                    'reviews_count' => (int) ($row['reviews_count'] ?? 0),
+                ];
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                '[MageCopilot_EdgeSync] Failed batch-prefetching review summaries: ' . $e->getMessage()
+            );
+        }
+    }
+
+    /**
+     * Resolve rating summary, count, and latest approved reviews for a product.
+     *
      * @param Product $product
      * @return array{rating_summary: float, reviews_count: int, reviews: list<array<string, mixed>>}
      */
@@ -1204,19 +1829,33 @@ class ProductDataMapper
 
         try {
             $connection = $this->resourceConnection->getConnection();
-            $summaryTable = $this->resourceConnection->getTableName('review_entity_summary');
+            if (array_key_exists($productId, $this->reviewSummaryCache)) {
+                $ratingSummary = $this->reviewSummaryCache[$productId]['rating_summary'];
+                $reviewsCount = $this->reviewSummaryCache[$productId]['reviews_count'];
+            } else {
+                $summaryTable = $this->resourceConnection->getTableName('review_entity_summary');
 
-            $selectSummary = $connection->select()
-                ->from($summaryTable, ['rating_summary', 'reviews_count'])
-                ->where('entity_pk_value = ?', $productId)
-                ->where('store_id IN (?)', [0, 1])
-                ->order('store_id DESC')
-                ->limit(1);
+                $selectSummary = $connection->select()
+                    ->from($summaryTable, ['rating_summary', 'reviews_count'])
+                    ->where('entity_pk_value = ?', $productId)
+                    ->where('entity_type = ?', 1)
+                    ->where('store_id IN (?)', $this->resolveScopedStoreIds())
+                    ->order('store_id DESC')
+                    ->limit(1);
 
-            $summaryRow = $connection->fetchRow($selectSummary);
-            if ($summaryRow) {
-                $ratingSummary = (float) $summaryRow['rating_summary'];
-                $reviewsCount = (int) $summaryRow['reviews_count'];
+                $summaryRow = $connection->fetchRow($selectSummary);
+                if ($summaryRow) {
+                    $ratingSummary = (float) $summaryRow['rating_summary'];
+                    $reviewsCount = (int) $summaryRow['reviews_count'];
+                }
+            }
+
+            if ($reviewsCount === 0) {
+                return [
+                    'rating_summary' => $ratingSummary,
+                    'reviews_count' => 0,
+                    'reviews' => []
+                ];
             }
 
             $reviewTable = $this->resourceConnection->getTableName('review');
