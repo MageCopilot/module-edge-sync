@@ -5,6 +5,16 @@ All notable changes to `magecopilot/module-edge-sync` will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-19
+
+### Added
+- **Batch SQL & MSI Stock Pre-fetching (`ProductDataMapper`)**: Added per-page batch prefetching (`prefetchForProducts()`, `prefetchStockForSkus()`) covering catalog rule prices (`CatalogRulePriceResolver::prefetchRulePrices()`), negative-cached review summaries, cross-sell/up-sell links, MSI `inventory_stock_{stock_id}` + `inventory_reservation` net quantities, `min_qty` threshold overrides, and legacy `cataloginventory_stock_status` fallback across simple, configurable, bundle, and grouped child products.
+- **Real Multi-Store & Multi-Website Emulation (`IndexerService`)**: Wired `Magento\Store\Model\App\Emulation` and `Magento\Framework\App\State` via `etc/di.xml` to emulate each active store view (`Area::AREA_FRONTEND`) cleanly with `addStoreFilter()`, strict per-store EAV/swatch/review scoping (`store_id IN [0, current]`), runtime cache resets around store transitions, and targeted `--store=<code>` isolation that preserves the primary `products` alias.
+- **DI Wiring & Service Unit Tests**: Added `CatalogRulePriceResolverTest`, `IndexCommandTest`, MSI batch/store-scope tests in `ProductDataMapperTest`, multi-store/multi-website tests in `IndexerServiceTest`, and `IndexerService` DI wiring assertions in `ConsumerDiWiringTest`.
+
+### Fixed
+- **Full Reindex Pagination & Memory Stability**: Reset `media_gallery_added`, `tier_price_added`, and `category_ids_added` collection flags after `clear()`, sorted paginated collections deterministically by `entity_id ASC`, set `has_stock_status_filter` so out-of-stock SKUs are retained under store emulation, deferred composite parent stock resolution after child aggregation, initialized CLI/worker area code (`Area::AREA_CRONTAB`) before store emulation, and split `alias_swap_ms` from `cleanup_ms`.
+
 ## [1.2.0] - 2026-12-16
 
 ### Added
