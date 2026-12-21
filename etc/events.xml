@@ -12,4 +12,12 @@
         <observer name="magecopilot_edgesync_category_move_after"
                   instance="MageCopilot\EdgeSync\Observer\CategorySaveCommitAfterObserver"/>
     </event>
+    <event name="review_save_commit_after">
+        <observer name="magecopilot_edgesync_review_save_commit_after"
+                  instance="MageCopilot\EdgeSync\Observer\ReviewSaveCommitAfterObserver"/>
+    </event>
+    <event name="review_delete_commit_after">
+        <observer name="magecopilot_edgesync_review_delete_commit_after"
+                  instance="MageCopilot\EdgeSync\Observer\ReviewSaveCommitAfterObserver"/>
+    </event>
 </config>

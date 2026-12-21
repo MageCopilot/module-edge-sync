@@ -111,6 +111,26 @@
                 </field>
             </group>
 
+            <group id="catalog" translate="label" type="text" sortOrder="25" showInDefault="1" showInWebsite="1" showInStore="1">
+                <label>Catalog Attributes &amp; Facets</label>
+
+                <field id="auto_discover_filterable_attributes" translate="label comment" type="select" sortOrder="10" showInDefault="1" showInWebsite="1" showInStore="1">
+                    <label>Auto-Discover Filterable &amp; Searchable Attributes</label>
+                    <source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
+                    <comment>Automatically discover catalog EAV attributes with is_filterable IN (1, 2) or is_searchable = 1 and export them under attr_*.</comment>
+                </field>
+
+                <field id="extra_facet_attributes" translate="label comment" type="text" sortOrder="20" showInDefault="1" showInWebsite="1" showInStore="1">
+                    <label>Extra Facet Attributes (CSV)</label>
+                    <comment>Optional comma-separated attribute codes to force-include (e.g. material,voltage,sleeve_length).</comment>
+                </field>
+
+                <field id="excluded_attributes" translate="label comment" type="text" sortOrder="30" showInDefault="1" showInWebsite="1" showInStore="1">
+                    <label>Excluded Attributes (CSV)</label>
+                    <comment>Comma-separated core or reserved attribute codes excluded from dynamic attr_* export.</comment>
+                </field>
+            </group>
+
             <group id="mview" translate="label" type="text" sortOrder="30" showInDefault="1" showInWebsite="0" showInStore="0">
                 <label>Durable Mview CDC Safety-Net</label>
 

@@ -127,4 +127,21 @@ class ConfigTest extends TestCase
         $fallbackConfig = new Config($this->createStub(ScopeConfigInterface::class), $this->encryptorStub);
         $this->assertSame(['http://typesense:8108'], $fallbackConfig->getNodes());
     }
+
+    public function testCatalogDynamicAttributeGettersParseCsvAndRespectDefaults(): void
+    {
+        $this->scopeConfigMock->expects($this->exactly(4))
+            ->method('getValue')
+            ->willReturnMap([
+                ['magecopilot_edgesync/catalog/auto_discover_filterable_attributes', ScopeInterface::SCOPE_STORE, 2, null],
+                ['magecopilot_edgesync/catalog/extra_facet_attributes', ScopeInterface::SCOPE_STORE, 2, ' Material, voltage, bad-code!, material '],
+                ['magecopilot_edgesync/catalog/excluded_attributes', ScopeInterface::SCOPE_STORE, 1, null],
+                ['magecopilot_edgesync/catalog/excluded_attributes', ScopeInterface::SCOPE_STORE, 2, 'status, sku'],
+            ]);
+
+        $this->assertTrue($this->config->isAutoDiscoverAttributesEnabled(2));
+        $this->assertSame(['material', 'voltage'], $this->config->getExtraFacetAttributes(2));
+        $this->assertSame(Config::DEFAULT_EXCLUDED_ATTRIBUTES, $this->config->getExcludedAttributes(1));
+        $this->assertSame(['status', 'sku'], $this->config->getExcludedAttributes(2));
+    }
 }

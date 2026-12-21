@@ -24,6 +24,32 @@ class Config
     private const XML_PATH_EMBEDDING_API_KEY = 'magecopilot_edgesync/embedding/api_key';
     private const XML_PATH_EMBEDDING_MODEL = 'magecopilot_edgesync/embedding/model';
     private const XML_PATH_EMBEDDING_DIMENSIONS = 'magecopilot_edgesync/embedding/dimensions';
+    private const XML_PATH_AUTO_DISCOVER_ATTRIBUTES =
+        'magecopilot_edgesync/catalog/auto_discover_filterable_attributes';
+    private const XML_PATH_EXTRA_FACET_ATTRIBUTES = 'magecopilot_edgesync/catalog/extra_facet_attributes';
+    private const XML_PATH_EXCLUDED_ATTRIBUTES = 'magecopilot_edgesync/catalog/excluded_attributes';
+
+    /**
+     * Default core attributes excluded from dynamic attr_* export.
+     */
+    public const DEFAULT_EXCLUDED_ATTRIBUTES = [
+        'status',
+        'visibility',
+        'tax_class_id',
+        'price',
+        'special_price',
+        'weight',
+        'sku',
+        'name',
+        'description',
+        'short_description',
+        'url_key',
+        'image',
+        'small_image',
+        'thumbnail',
+        'media_gallery',
+        'tier_price',
+    ];
 
     /**
      * @param ScopeConfigInterface $scopeConfig
@@ -213,5 +239,80 @@ class Config
             $storeId
         );
         return $threshold > 0 ? $threshold : 5000;
+    }
+
+    /**
+     * Check whether automatic EAV attribute discovery is enabled.
+     *
+     * @param int|null $storeId
+     * @return bool
+     */
+    public function isAutoDiscoverAttributesEnabled(?int $storeId = null): bool
+    {
+        $val = $this->scopeConfig->getValue(
+            self::XML_PATH_AUTO_DISCOVER_ATTRIBUTES,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+        return $val === null ? true : (bool) $val;
+    }
+
+    /**
+     * Get extra attribute codes configured for forced dynamic facet export.
+     *
+     * @param int|null $storeId
+     * @return list<string>
+     */
+    public function getExtraFacetAttributes(?int $storeId = null): array
+    {
+        $raw = (string) $this->scopeConfig->getValue(
+            self::XML_PATH_EXTRA_FACET_ATTRIBUTES,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+        return $this->parseCsvAttributeCodes($raw);
+    }
+
+    /**
+     * Get attribute codes excluded from dynamic attr_* export.
+     *
+     * @param int|null $storeId
+     * @return list<string>
+     */
+    public function getExcludedAttributes(?int $storeId = null): array
+    {
+        $raw = $this->scopeConfig->getValue(
+            self::XML_PATH_EXCLUDED_ATTRIBUTES,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+        if ($raw === null) {
+            return self::DEFAULT_EXCLUDED_ATTRIBUTES;
+        }
+        return $this->parseCsvAttributeCodes((string) $raw);
+    }
+
+    /**
+     * Parse a comma-separated list of EAV attribute codes into normalized unique lowercase identifiers.
+     *
+     * @param string $raw
+     * @return list<string>
+     */
+    private function parseCsvAttributeCodes(string $raw): array
+    {
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return [];
+        }
+
+        $codes = [];
+        foreach (explode(',', $trimmed) as $part) {
+            $code = strtolower(trim($part));
+            if ($code !== '' && preg_match('/^[a-z][a-z0-9_]*$/', $code) === 1 && !in_array($code, $codes, true)) {
+                $codes[] = $code;
+            }
+        }
+
+        return $codes;
     }
 }

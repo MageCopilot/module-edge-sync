@@ -173,4 +173,55 @@ class CategorySaveCommitAfterObserverTest extends TestCase
 
         $this->observer->execute($observerStub);
     }
+
+    public function testExecuteDispatchesWhenIsAnchorChanges(): void
+    {
+        $this->configStub->method('isEnabled')->willReturn(true);
+        $this->connectionStub->method('getTransactionLevel')->willReturn(0);
+
+        $categoryStub = $this->createStub(Category::class);
+        $categoryStub->method('getId')->willReturn(3);
+        $categoryStub->method('getPath')->willReturn('1/2/3');
+        $categoryStub->method('dataHasChangedFor')->willReturnCallback(
+            static fn(string $field): bool => $field === 'is_anchor'
+        );
+        $categoryStub->method('getData')->willReturn(null);
+
+        $descendantSelectStub = $this->createStub(Select::class);
+        $descendantSelectStub->method('from')->willReturnSelf();
+        $descendantSelectStub->method('where')->willReturnSelf();
+
+        $relSelectStub = $this->createStub(Select::class);
+        $relSelectStub->method('distinct')->willReturnSelf();
+        $relSelectStub->method('from')->willReturnSelf();
+        $relSelectStub->method('where')->willReturnSelf();
+
+        $this->connectionStub->method('select')
+            ->willReturnOnConsecutiveCalls($descendantSelectStub, $relSelectStub);
+        $this->connectionStub->method('fetchCol')
+            ->willReturnOnConsecutiveCalls(['5'], ['42']);
+
+        $this->deltaDispatcherMock->expects($this->once())
+            ->method('dispatchIds')
+            ->with([42], 'category_save', ['category_id' => 3])
+            ->willReturn([
+                'status' => 'ok',
+                'total' => 1,
+                'published_chunks' => 1,
+                'direct_synced' => 0,
+                'buffered' => 0,
+                'staggered' => 0,
+            ]);
+
+        $eventStub = $this->createStub(Event::class);
+        $eventStub->method('getName')->willReturn('catalog_category_save_commit_after');
+        $eventStub->method('getData')->willReturnCallback(
+            static fn(string $key): mixed => $key === 'category' ? $categoryStub : null
+        );
+
+        $observerStub = $this->createStub(Observer::class);
+        $observerStub->method('getEvent')->willReturn($eventStub);
+
+        $this->observer->execute($observerStub);
+    }
 }

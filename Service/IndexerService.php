@@ -34,7 +34,8 @@ class IndexerService
         private ?ResourceConnection $resourceConnection = null,
         private ?LockManagerInterface $lockManager = null,
         private ?Emulation $appEmulation = null,
-        private ?State $appState = null
+        private ?State $appState = null,
+        private ?CategoryIndexerService $categoryIndexerService = null
     ) {
     }
 
@@ -314,6 +315,16 @@ class IndexerService
             }
 
             $stats = $this->indexPartitionsFullCatalog($mainCollection, $partitions, $physicalMap);
+        }
+
+        if ($this->categoryIndexerService !== null) {
+            try {
+                $this->categoryIndexerService->syncAllStores($targetStore, $recreateCollection);
+            } catch (\Throwable $e) {
+                $this->logger->warning(
+                    '[MageCopilot_EdgeSync] Category collection sync failed during reindexAll: ' . $e->getMessage()
+                );
+            }
         }
 
         $duration = round(microtime(true) - $startTime, 2);

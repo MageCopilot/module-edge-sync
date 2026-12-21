@@ -13,6 +13,7 @@ use Magento\Customer\Api\GroupRepositoryInterface;
 use Magento\Framework\Api\SearchCriteriaBuilder;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DataObject;
+use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\UrlInterface;
 use Magento\GroupedProduct\Model\Product\Type\Grouped as GroupedType;
 use Magento\InventorySalesApi\Api\Data\SalesChannelInterface;
@@ -54,6 +55,36 @@ class ProductDataMapper
     /** @var array<string, array{0: bool, 1: float}> */
     private array $stockCache = [];
 
+    private const MAX_CATEGORY_POSITIONS = 50;
+
+    /**
+     * Batch cache of category assignments and positions per product ID.
+     *
+     * @var array<int, array{category_ids: list<int>, positions: array<int, int>}>
+     */
+    private array $categoryIndexCache = [];
+
+    /**
+     * Batch cache of canonical product request_path values keyed by product ID.
+     *
+     * @var array<int, string>
+     */
+    private array $urlRewriteCache = [];
+
+    /**
+     * Batch cache of allowed customer group IDs from Adobe Commerce Shared Catalogs keyed by SKU.
+     *
+     * @var array<string, list<int>>
+     */
+    private array $sharedCatalogGroupsCache = [];
+
+    /**
+     * Cached check for whether Adobe Commerce Shared Catalog tables exist.
+     *
+     * @var bool|null
+     */
+    private ?bool $hasSharedCatalogTablesCache = null;
+
     /** @var float|null */
     private ?float $defaultMinQtyCache = null;
 
@@ -71,7 +102,9 @@ class ProductDataMapper
         private ?CatalogRulePriceResolver $catalogRulePriceResolver = null,
         private ?GroupRepositoryInterface $groupRepository = null,
         private ?SearchCriteriaBuilder $searchCriteriaBuilder = null,
-        private ?StockResolverInterface $stockResolver = null
+        private ?StockResolverInterface $stockResolver = null,
+        private ?DynamicAttributeResolver $dynamicAttributeResolver = null,
+        private ?StoreTaxRateResolver $taxRateResolver = null
     ) {
     }
 
@@ -106,11 +139,14 @@ class ProductDataMapper
 
             $this->prefetchReviewSummaries($cleanIds);
             $this->prefetchLinkedProducts($cleanIds);
+            $this->prefetchCategoryIndex($cleanIds);
+            $this->prefetchUrlRewrites($cleanIds);
         }
 
         if ($skus !== [] || $idToSku !== []) {
             $targetSkus = $skus !== [] ? $skus : array_values($idToSku);
             $this->prefetchStockForSkus($targetSkus, $websiteId, $idToSku);
+            $this->prefetchSharedCatalogGroups($targetSkus);
         }
     }
 
@@ -127,6 +163,9 @@ class ProductDataMapper
         $this->productNameCache = [];
         $this->reviewSummaryCache = [];
         $this->linkedProductsCache = [];
+        $this->categoryIndexCache = [];
+        $this->urlRewriteCache = [];
+        $this->sharedCatalogGroupsCache = [];
         $this->stockCache = [];
         $this->catalogRulePriceResolver?->clearCache();
     }
@@ -145,6 +184,9 @@ class ProductDataMapper
         $this->websiteStockIdCache = [];
         $this->defaultMinQtyCache = null;
         $this->mediaBaseUrl = null;
+        $this->hasSharedCatalogTablesCache = null;
+        $this->dynamicAttributeResolver?->resetRuntimeCache();
+        $this->taxRateResolver?->resetRuntimeCache();
     }
 
     /**
@@ -231,8 +273,21 @@ class ProductDataMapper
         $groupPrices = $resolvedGroupPrices['map'];
         $groupPricesList = $resolvedGroupPrices['list'];
 
-        // Categories
-        $categoryIds = array_map('intval', (array) $product->getCategoryIds());
+        $productId = (int) $product->getId();
+        $visibility = (int) ($product->getVisibility() ?: 4);
+
+        // Categories (prefer batch-prefetched index with anchor inheritance and positions)
+        $categoryPositions = [];
+        if ($productId > 0 && isset($this->categoryIndexCache[$productId])) {
+            $categoryIds = $this->categoryIndexCache[$productId]['category_ids'];
+            $categoryPositions = $this->categoryIndexCache[$productId]['positions'];
+        } else {
+            $excludedRootIds = $this->resolveExcludedRootCategoryIds();
+            $categoryIds = array_values(array_unique(array_filter(
+                array_map('intval', (array) $product->getCategoryIds()),
+                static fn(int $id): bool => $id > 0 && !in_array($id, $excludedRootIds, true)
+            )));
+        }
         $categoryNames = [];
         $categorySlugs = [];
 
@@ -377,6 +432,11 @@ class ProductDataMapper
         $gbpRate = $this->currencyRateResolver ? $this->currencyRateResolver->getRate($baseCurrency, 'GBP') : 0.78;
         $brlRate = $this->currencyRateResolver ? $this->currencyRateResolver->getRate($baseCurrency, 'BRL') : 5.60;
 
+        $urlPath = ($productId > 0 && isset($this->urlRewriteCache[$productId]))
+            ? $this->urlRewriteCache[$productId]
+            : ltrim($urlKey, '/');
+        $taxClassId = (int) ($product->getData('tax_class_id') ?: 0);
+
         $doc = [
             'id' => (string) $product->getId(),
             'sku' => $sku,
@@ -407,6 +467,7 @@ class ProductDataMapper
             'price_group_3' => $groupPrices[3] ?? $effectivePrice,
             'store_ids' => array_values(array_unique($storeIds)),
             'stores' => array_values(array_unique($storeCodes)),
+            'visibility' => $visibility,
             'category_ids' => array_values(array_unique($categoryIds)),
             'category_names' => array_values(array_unique($categoryNames)),
             'category_slugs' => array_values(array_unique($categorySlugs)),
@@ -415,6 +476,8 @@ class ProductDataMapper
             'image_url' => $imageUrl,
             'images' => $galleryImages,
             'url_key' => $urlKey,
+            'url_path' => $urlPath,
+            'tax_class_id' => $taxClassId,
             'color' => $color,
             'size' => $size,
             'brand' => $brand,
@@ -425,6 +488,38 @@ class ProductDataMapper
         // Export dynamic price_group_{id} fields for all configured customer groups
         foreach ($groupPrices as $gId => $gPrice) {
             $doc["price_group_{$gId}"] = (float) round($gPrice, 2);
+        }
+
+        if ($this->taxRateResolver !== null) {
+            $activeStoreId = $this->resolveCurrentStoreId();
+            $doc['price_incl_tax'] = $this->taxRateResolver->calculatePriceInclTax(
+                $price,
+                $taxClassId,
+                $activeStoreId
+            );
+            $doc['special_price_incl_tax'] = $specialPrice !== null
+                ? $this->taxRateResolver->calculatePriceInclTax($specialPrice, $taxClassId, $activeStoreId)
+                : null;
+        }
+
+        if ($categoryPositions !== []) {
+            $exportedPositions = 0;
+            foreach ($categoryPositions as $catId => $pos) {
+                if ($exportedPositions >= self::MAX_CATEGORY_POSITIONS) {
+                    break;
+                }
+                $doc["cat_pos_{$catId}"] = (int) $pos;
+                $exportedPositions++;
+            }
+        }
+
+        $doc = $this->appendDynamicAttributes($product, $doc);
+
+        $allowedGroups = $this->hasSharedCatalogTablesCache === true
+            ? ($this->sharedCatalogGroupsCache[$sku] ?? [])
+            : [];
+        if ($allowedGroups !== []) {
+            $doc['allowed_customer_groups'] = $allowedGroups;
         }
 
         // Format and append tier prices if present
@@ -922,6 +1017,434 @@ class ProductDataMapper
             $this->logger->error('[MageCopilot_EdgeSync] Error resolving grouped data: ' . $e->getMessage());
             return null;
         }
+    }
+
+    /**
+     * Batch-prefetch category assignments (including anchor parents) and positions for a page of products.
+     *
+     * @param list<int> $productIds
+     * @return void
+     */
+    private function prefetchCategoryIndex(array $productIds): void
+    {
+        if ($this->resourceConnection === null) {
+            return;
+        }
+
+        $missingIds = [];
+        foreach ($productIds as $pid) {
+            if ($pid > 0 && !array_key_exists($pid, $this->categoryIndexCache)) {
+                $missingIds[] = $pid;
+            }
+        }
+
+        if ($missingIds === []) {
+            return;
+        }
+
+        $storeId = $this->resolveCurrentStoreId();
+
+        try {
+            $connection = $this->resourceConnection->getConnection();
+            $tableInfo = $this->resolveCategoryIndexTable($connection, $storeId);
+            if ($tableInfo === null) {
+                return;
+            }
+
+            $select = $connection->select()
+                ->from($tableInfo['table'], ['product_id', 'category_id', 'position'])
+                ->where('product_id IN (?)', $missingIds);
+
+            if ($tableInfo['scoped_to_store']) {
+                $select->where('store_id = ?', $storeId);
+            }
+
+            $rows = $connection->fetchAll($select);
+            if ($rows === []) {
+                return;
+            }
+
+            $excludedRootIds = $this->resolveExcludedRootCategoryIds();
+            $positionsByProduct = [];
+
+            foreach ($rows as $row) {
+                if (!is_array($row) || !isset($row['product_id'], $row['category_id'])) {
+                    continue;
+                }
+                $pid = (int) $row['product_id'];
+                $catId = (int) $row['category_id'];
+                if ($pid <= 0 || $catId <= 0 || in_array($catId, $excludedRootIds, true)) {
+                    continue;
+                }
+                $positionsByProduct[$pid][$catId] = (int) ($row['position'] ?? 0);
+            }
+
+            foreach ($positionsByProduct as $pid => $positions) {
+                ksort($positions, SORT_NUMERIC);
+                $this->categoryIndexCache[$pid] = [
+                    'category_ids' => array_keys($positions),
+                    'positions' => $positions,
+                ];
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                '[MageCopilot_EdgeSync] Failed batch-prefetching category index: ' . $e->getMessage()
+            );
+        }
+    }
+
+    /**
+     * Resolve the category-product index table to query for the active store.
+     *
+     * @param AdapterInterface $connection
+     * @param int $storeId
+     * @return array{table: string, scoped_to_store: bool}|null
+     */
+    private function resolveCategoryIndexTable(AdapterInterface $connection, int $storeId): ?array
+    {
+        $candidates = [
+            [
+                'table' => $this->resourceConnection->getTableName('catalog_category_product_index_store' . $storeId),
+                'scoped_to_store' => true,
+            ],
+            [
+                'table' => $this->resourceConnection->getTableName('catalog_category_product_index'),
+                'scoped_to_store' => true,
+            ],
+            [
+                'table' => $this->resourceConnection->getTableName('catalog_category_product'),
+                'scoped_to_store' => false,
+            ],
+        ];
+
+        foreach ($candidates as $candidate) {
+            if ($connection->isTableExists($candidate['table'])) {
+                return $candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Resolve root category IDs to omit from product category_ids and position fields.
+     *
+     * @return list<int>
+     */
+    private function resolveExcludedRootCategoryIds(): array
+    {
+        $excluded = [1];
+        try {
+            $store = $this->storeManager->getStore();
+            if ($store instanceof Store) {
+                $rootCategoryId = (int) $store->getRootCategoryId();
+                if ($rootCategoryId > 1) {
+                    $excluded[] = $rootCategoryId;
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->logger->debug(
+                '[MageCopilot_EdgeSync] Unable to resolve store root category ID: ' . $e->getMessage()
+            );
+        }
+
+        return $excluded;
+    }
+
+    /**
+     * Batch-prefetch canonical product URL rewrites for a page of product IDs.
+     *
+     * @param list<int> $productIds
+     * @return void
+     */
+    private function prefetchUrlRewrites(array $productIds): void
+    {
+        if ($this->resourceConnection === null) {
+            return;
+        }
+
+        $missingIds = [];
+        foreach ($productIds as $pid) {
+            if ($pid > 0 && !array_key_exists($pid, $this->urlRewriteCache)) {
+                $missingIds[] = $pid;
+            }
+        }
+
+        if ($missingIds === []) {
+            return;
+        }
+
+        $storeId = $this->resolveCurrentStoreId();
+
+        try {
+            $connection = $this->resourceConnection->getConnection();
+            $rewriteTable = $this->resourceConnection->getTableName('url_rewrite');
+            if (!$connection->isTableExists($rewriteTable)) {
+                return;
+            }
+
+            $select = $connection->select()
+                ->from($rewriteTable, ['entity_id', 'request_path', 'metadata'])
+                ->where('entity_type = ?', 'product')
+                ->where('entity_id IN (?)', $missingIds)
+                ->where('store_id = ?', $storeId)
+                ->where('redirect_type = ?', 0)
+                ->order('url_rewrite_id ASC');
+
+            $rows = $connection->fetchAll($select);
+            $canonicalPaths = [];
+            $fallbackPaths = [];
+
+            foreach ($rows as $row) {
+                if (!is_array($row) || !isset($row['entity_id'], $row['request_path'])) {
+                    continue;
+                }
+                $entityId = (int) $row['entity_id'];
+                $requestPath = ltrim(trim((string) $row['request_path']), '/');
+                if ($entityId <= 0 || $requestPath === '') {
+                    continue;
+                }
+
+                $rawMeta = trim((string) ($row['metadata'] ?? ''));
+                $isCanonical = ($rawMeta === '' || $rawMeta === '[]');
+                if ($isCanonical && !isset($canonicalPaths[$entityId])) {
+                    $canonicalPaths[$entityId] = $requestPath;
+                } elseif (!isset($fallbackPaths[$entityId])) {
+                    $fallbackPaths[$entityId] = $requestPath;
+                }
+            }
+
+            foreach ($missingIds as $pid) {
+                if (isset($canonicalPaths[$pid])) {
+                    $this->urlRewriteCache[$pid] = $canonicalPaths[$pid];
+                } elseif (isset($fallbackPaths[$pid])) {
+                    $this->urlRewriteCache[$pid] = $fallbackPaths[$pid];
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                '[MageCopilot_EdgeSync] Failed batch-prefetching url_rewrite paths: ' . $e->getMessage()
+            );
+        }
+    }
+
+    /**
+     * Batch-prefetch allowed customer groups from Adobe Commerce Shared Catalogs when installed.
+     *
+     * @param array $skus
+     * @phpstan-param array<int|string> $skus
+     * @return void
+     */
+    private function prefetchSharedCatalogGroups(array $skus): void
+    {
+        if ($this->resourceConnection === null || $this->hasSharedCatalogTablesCache === false) {
+            return;
+        }
+
+        $missingSkus = [];
+        foreach ($skus as $rawSku) {
+            $cleanSku = trim((string) $rawSku);
+            if ($cleanSku !== '' && !array_key_exists($cleanSku, $this->sharedCatalogGroupsCache)) {
+                $missingSkus[$cleanSku] = $cleanSku;
+            }
+        }
+        $missingSkuList = array_values($missingSkus);
+        if ($missingSkuList === []) {
+            return;
+        }
+
+        try {
+            $connection = $this->resourceConnection->getConnection();
+            $scpiTable = $this->resourceConnection->getTableName('shared_catalog_product_item');
+            $scTable = $this->resourceConnection->getTableName('shared_catalog');
+
+            if ($this->hasSharedCatalogTablesCache === null) {
+                $this->hasSharedCatalogTablesCache =
+                    $connection->isTableExists($scpiTable) && $connection->isTableExists($scTable);
+            }
+
+            if (!$this->hasSharedCatalogTablesCache) {
+                return;
+            }
+
+            $select = $connection->select()
+                ->from(['scpi' => $scpiTable], ['sku'])
+                ->join(
+                    ['sc' => $scTable],
+                    'scpi.customer_group_id = sc.customer_group_id',
+                    ['customer_group_id']
+                )
+                ->where('scpi.sku IN (?)', $missingSkuList);
+
+            $rows = $connection->fetchAll($select);
+            $groupsBySku = [];
+
+            foreach ($rows as $row) {
+                if (!is_array($row) || !isset($row['sku'], $row['customer_group_id'])) {
+                    continue;
+                }
+                $rowSku = trim((string) $row['sku']);
+                if ($rowSku === '') {
+                    continue;
+                }
+                $groupId = (int) $row['customer_group_id'];
+                if ($groupId >= 0) {
+                    $groupsBySku[$rowSku][$groupId] = $groupId;
+                }
+            }
+
+            foreach ($groupsBySku as $rowSku => $groupMap) {
+                $groupIds = array_values($groupMap);
+                sort($groupIds, SORT_NUMERIC);
+                $this->sharedCatalogGroupsCache[$rowSku] = $groupIds;
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                '[MageCopilot_EdgeSync] Failed batch-prefetching Shared Catalog groups: ' . $e->getMessage()
+            );
+        }
+    }
+
+    /**
+     * Append resolved dynamic EAV attributes onto the Typesense product document under attr_*.
+     *
+     * @param Product $product
+     * @param array $doc
+     * @phpstan-param array<string, mixed> $doc
+     * @return array<string, mixed>
+     */
+    private function appendDynamicAttributes(Product $product, array $doc): array
+    {
+        if ($this->dynamicAttributeResolver === null) {
+            return $doc;
+        }
+
+        foreach ($this->dynamicAttributeResolver->resolveAttributes() as $attr) {
+            $code = $attr['attribute_code'];
+            if (in_array($code, ['color', 'size', 'brand'], true)) {
+                continue;
+            }
+
+            $fieldName = $attr['field_name'];
+            if (array_key_exists($fieldName, $doc)) {
+                continue;
+            }
+
+            $value = $this->extractDynamicAttributeValue(
+                $product,
+                $code,
+                $attr['typesense_type'],
+                $attr['frontend_input']
+            );
+            if ($value !== null) {
+                $doc[$fieldName] = $value;
+            }
+        }
+
+        return $doc;
+    }
+
+    /**
+     * Extract and normalize a dynamic EAV attribute value matching its Typesense schema type.
+     *
+     * @param Product $product
+     * @param string $code
+     * @param string $typesenseType
+     * @param string $frontendInput
+     * @return list<string>|bool|float|string|null
+     */
+    private function extractDynamicAttributeValue(
+        Product $product,
+        string $code,
+        string $typesenseType,
+        string $frontendInput
+    ): array|bool|float|string|null {
+        if ($typesenseType === 'string[]') {
+            return $this->extractDynamicOptionLabels($product, $code, $frontendInput);
+        }
+
+        if ($typesenseType === 'bool') {
+            $raw = $product->getData($code);
+            if ($raw === null || $raw === '') {
+                return null;
+            }
+            if (is_bool($raw)) {
+                return $raw;
+            }
+            if (is_numeric($raw)) {
+                return ((int) $raw) === 1;
+            }
+            return in_array(strtolower(trim((string) $raw)), ['1', 'true', 'yes'], true);
+        }
+
+        if ($typesenseType === 'float') {
+            $raw = $product->getData($code);
+            return is_numeric($raw) ? (float) $raw : null;
+        }
+
+        $val = $this->getAttributeText($product, $code);
+        return ($val !== null && trim($val) !== '') ? trim($val) : null;
+    }
+
+    /**
+     * Extract translated option labels for select, multiselect, and swatch attributes.
+     *
+     * @param Product $product
+     * @param string $code
+     * @param string $frontendInput
+     * @return list<string>|null
+     */
+    private function extractDynamicOptionLabels(Product $product, string $code, string $frontendInput): ?array
+    {
+        $textVal = false;
+        try {
+            $textVal = $product->getAttributeText($code);
+        } catch (\Throwable $e) {
+            $this->logger->debug(sprintf(
+                '[MageCopilot_EdgeSync] Failed reading attribute text for "%s": %s',
+                $code,
+                $e->getMessage()
+            ));
+        }
+
+        $labels = [];
+        if (is_array($textVal)) {
+            $labels = $textVal;
+        } elseif (is_string($textVal) && trim($textVal) !== '') {
+            $labels = $frontendInput === 'multiselect' ? explode(',', $textVal) : [$textVal];
+        } else {
+            $raw = $product->getData($code);
+            if (is_array($raw)) {
+                $labels = $raw;
+            } elseif (is_string($raw) && $this->isNonNumericLabelString($raw)) {
+                $labels = $frontendInput === 'multiselect' ? explode(',', $raw) : [$raw];
+            }
+        }
+
+        $clean = [];
+        foreach ($labels as $item) {
+            if (!is_scalar($item)) {
+                continue;
+            }
+            $trimmed = trim((string) $item);
+            if ($trimmed !== '' && !in_array($trimmed, $clean, true)) {
+                $clean[] = $trimmed;
+            }
+        }
+
+        return $clean !== [] ? $clean : null;
+    }
+
+    /**
+     * Check whether a raw attribute string holds text labels rather than numeric option IDs.
+     *
+     * @param string $raw
+     * @return bool
+     */
+    private function isNonNumericLabelString(string $raw): bool
+    {
+        $trimmed = trim($raw);
+        return $trimmed !== '' && preg_match('/^\d+(,\d+)*$/', $trimmed) !== 1;
     }
 
     /**

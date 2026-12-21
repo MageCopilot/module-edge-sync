@@ -9,6 +9,11 @@
                 <collection_name>products</collection_name>
                 <batch_size>250</batch_size>
             </general>
+            <catalog>
+                <auto_discover_filterable_attributes>1</auto_discover_filterable_attributes>
+                <extra_facet_attributes/>
+                <excluded_attributes>status,visibility,tax_class_id,price,special_price,weight,sku,name,description,short_description,url_key,image,small_image,thumbnail,media_gallery,tier_price</excluded_attributes>
+            </catalog>
             <mview>
                 <safety_net_enabled>1</safety_net_enabled>
                 <dispatch_limit>500</dispatch_limit>

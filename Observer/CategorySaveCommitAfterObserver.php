@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace MageCopilot\EdgeSync\Observer;
 
 use MageCopilot\EdgeSync\Model\Config;
+use MageCopilot\EdgeSync\Service\CategoryIndexerService;
 use MageCopilot\EdgeSync\Service\ProductDeltaDispatcher;
 use Magento\Catalog\Model\Category;
 use Magento\Framework\App\ResourceConnection;
@@ -23,6 +24,7 @@ class CategorySaveCommitAfterObserver implements ObserverInterface
         'url_key',
         'url_path',
         'is_active',
+        'is_anchor',
         'parent_id',
         'path',
     ];
@@ -32,12 +34,14 @@ class CategorySaveCommitAfterObserver implements ObserverInterface
      * @param ResourceConnection $resourceConnection
      * @param ProductDeltaDispatcher $deltaDispatcher
      * @param LoggerInterface $logger
+     * @param CategoryIndexerService|null $categoryIndexerService
      */
     public function __construct(
         private readonly Config $config,
         private readonly ResourceConnection $resourceConnection,
         private readonly ProductDeltaDispatcher $deltaDispatcher,
-        private readonly LoggerInterface $logger
+        private readonly LoggerInterface $logger,
+        private readonly ?CategoryIndexerService $categoryIndexerService = null
     ) {
     }
 
@@ -83,12 +87,14 @@ class CategorySaveCommitAfterObserver implements ObserverInterface
                 $resource = $category->getResource();
                 if ($resource instanceof AbstractResource) {
                     $resource->addCommitCallback(function () use (
+                        $category,
                         $categoryId,
                         $categoryPath,
                         $resolveTree,
                         $changedProductIds,
                         $reason
                     ): void {
+                        $this->syncCategoryDocument($category);
                         $this->dispatchAffectedProducts(
                             $categoryId,
                             $categoryPath,
@@ -99,6 +105,10 @@ class CategorySaveCommitAfterObserver implements ObserverInterface
                     });
                     return;
                 }
+            }
+
+            if ($isMove || $changedAttributes) {
+                $this->syncCategoryDocument($category);
             }
 
             $this->dispatchAffectedProducts(
@@ -113,6 +123,29 @@ class CategorySaveCommitAfterObserver implements ObserverInterface
                 '[MageCopilot_EdgeSync] Category CDC observer failed for category ID %d (%s): %s',
                 $categoryId,
                 $reason,
+                $e->getMessage()
+            ));
+        }
+    }
+
+    /**
+     * Synchronize category metadata document to the lightweight Typesense categories collection.
+     *
+     * @param Category $category
+     * @return void
+     */
+    private function syncCategoryDocument(Category $category): void
+    {
+        if ($this->categoryIndexerService === null) {
+            return;
+        }
+
+        try {
+            $this->categoryIndexerService->syncCategory($category);
+        } catch (\Throwable $e) {
+            $this->logger->warning(sprintf(
+                '[MageCopilot_EdgeSync] Category document sync failed for category ID %d: %s',
+                (int) $category->getId(),
                 $e->getMessage()
             ));
         }

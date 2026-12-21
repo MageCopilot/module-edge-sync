@@ -1552,4 +1552,746 @@ class ProductDataMapperTest extends TestCase
         $this->assertTrue($varcharScoped, 'catalog_product_entity_varchar must filter store_id IN [0, 2]');
         $this->assertTrue($decimalScoped, 'catalog_product_entity_decimal must filter store_id IN [0, 2]');
     }
+
+    public function testPrefetchCategoryIndexExportsVisibilityAnchorCategoriesPositionsAndResetsBatchCache(): void
+    {
+        $anchorCat = $this->createStub(Category::class);
+        $anchorCat->method('getId')->willReturn(3);
+        $anchorCat->method('getName')->willReturn('Anchor Parent');
+        $anchorCat->method('getUrlKey')->willReturn('anchor-parent');
+
+        $subCat = $this->createStub(Category::class);
+        $subCat->method('getId')->willReturn(5);
+        $subCat->method('getName')->willReturn('Subcategory');
+        $subCat->method('getUrlKey')->willReturn('subcategory');
+
+        $categoryCollection = $this->createStub(CategoryCollection::class);
+        $categoryCollection->method('addAttributeToSelect')->willReturnSelf();
+        $categoryCollection->method('getIterator')->willReturn(new \ArrayIterator([$anchorCat, $subCat]));
+
+        $catFactoryStub = $this->createStub(CategoryCollectionFactory::class);
+        $catFactoryStub->method('create')->willReturn($categoryCollection);
+
+        $queriedTables = [];
+        $capturedWhere = [];
+        $selectStub = $this->createStub(\Magento\Framework\DB\Select::class);
+        $selectStub->method('from')->willReturnCallback(
+            function (mixed $name) use ($selectStub, &$queriedTables): \Magento\Framework\DB\Select {
+                $tbl = is_string($name) ? $name : (string) reset($name);
+                $queriedTables[] = $tbl;
+                return $selectStub;
+            }
+        );
+        $selectStub->method('join')->willReturnSelf();
+        $selectStub->method('where')->willReturnCallback(
+            function (
+                string $cond,
+                mixed $value = null
+            ) use (
+                $selectStub,
+                &$queriedTables,
+                &$capturedWhere
+            ): \Magento\Framework\DB\Select {
+                $capturedWhere[] = [end($queriedTables), $cond, $value];
+                return $selectStub;
+            }
+        );
+        $selectStub->method('order')->willReturnSelf();
+        $selectStub->method('limit')->willReturnSelf();
+
+        $connectionStub = $this->createStub(\Magento\Framework\DB\Adapter\AdapterInterface::class);
+        $connectionStub->method('select')->willReturn($selectStub);
+        $connectionStub->method('isTableExists')->willReturnCallback(
+            static fn(string $table): bool => $table === 'catalog_category_product_index_store1'
+        );
+        $connectionStub->method('fetchAll')->willReturnCallback(
+            static function () use (&$queriedTables): array {
+                if (end($queriedTables) === 'catalog_category_product_index_store1') {
+                    return [
+                        ['product_id' => 42, 'category_id' => 1, 'position' => 0],
+                        ['product_id' => 42, 'category_id' => 2, 'position' => 0],
+                        ['product_id' => 42, 'category_id' => 5, 'position' => 1],
+                        ['product_id' => 42, 'category_id' => 3, 'position' => 10],
+                    ];
+                }
+                return [];
+            }
+        );
+
+        $resourceStub = $this->createStub(\Magento\Framework\App\ResourceConnection::class);
+        $resourceStub->method('getConnection')->willReturn($connectionStub);
+        $resourceStub->method('getTableName')->willReturnArgument(0);
+
+        $storeStub = $this->createStub(Store::class);
+        $storeStub->method('getId')->willReturn(1);
+        $storeStub->method('getWebsiteId')->willReturn(1);
+        $storeStub->method('getRootCategoryId')->willReturn(2);
+        $storeStub->method('getBaseUrl')->willReturn('https://example.com/media/');
+
+        $storeManagerStub = $this->createStub(StoreManagerInterface::class);
+        $storeManagerStub->method('getStore')->willReturn($storeStub);
+        $storeManagerStub->method('getStores')->willReturn([$storeStub]);
+
+        $this->isSalableStub->method('execute')->willReturn(true);
+        $this->salableQtyStub->method('execute')->willReturn(10.0);
+
+        $mapper = new ProductDataMapper(
+            $catFactoryStub,
+            $this->stockRegistryStub,
+            $this->isSalableStub,
+            $this->salableQtyStub,
+            $storeManagerStub,
+            $this->loggerStub,
+            $resourceStub
+        );
+
+        $product = new class extends Product {
+            public function __construct()
+            {
+            }
+            public function getId()
+            {
+                return 42;
+            }
+            public function getSku()
+            {
+                return 'ANCHOR-SKU-42';
+            }
+            public function getName()
+            {
+                return 'Catalog Only Anchor Product';
+            }
+            public function getVisibility()
+            {
+                return 2;
+            }
+            public function getPrice()
+            {
+                return 99.0;
+            }
+            public function getSpecialPrice()
+            {
+                return null;
+            }
+            public function getTierPrices()
+            {
+                return [];
+            }
+            public function getCategoryIds()
+            {
+                return [5];
+            }
+            public function getImage()
+            {
+                return '';
+            }
+            public function getMediaGalleryEntries()
+            {
+                return [];
+            }
+            public function getUrlKey()
+            {
+                return 'catalog-only-anchor-product';
+            }
+            public function getCreatedAt()
+            {
+                return '2026-01-01 00:00:00';
+            }
+        };
+
+        $mapper->prefetchForProducts([42], 1);
+        $doc = $mapper->map($product);
+
+        $this->assertSame(2, $doc['visibility']);
+        $this->assertSame([3, 5], $doc['category_ids']);
+        $this->assertSame(['Anchor Parent', 'Subcategory'], $doc['category_names']);
+        $this->assertSame(['anchor-parent', 'subcategory'], $doc['category_slugs']);
+        $this->assertSame(10, $doc['cat_pos_3']);
+        $this->assertSame(1, $doc['cat_pos_5']);
+        $this->assertArrayNotHasKey('cat_pos_1', $doc);
+        $this->assertArrayNotHasKey('cat_pos_2', $doc);
+
+        $storeScoped = false;
+        foreach ($capturedWhere as [$tbl, $cond, $val]) {
+            if ($tbl === 'catalog_category_product_index_store1' && $cond === 'store_id = ?' && $val === 1) {
+                $storeScoped = true;
+            }
+        }
+        $this->assertTrue($storeScoped);
+
+        // Resetting batch caches clears categoryIndexCache so un-prefetched map() falls back to direct IDs
+        $mapper->resetBatchCaches();
+        $fallbackDoc = $mapper->map($product);
+
+        $this->assertSame([5], $fallbackDoc['category_ids']);
+        $this->assertArrayNotHasKey('cat_pos_3', $fallbackDoc);
+        $this->assertArrayNotHasKey('cat_pos_5', $fallbackDoc);
+    }
+
+    public function testPrefetchCategoryIndexFallsBackToLegacyRelationTableAndCapsPositions(): void
+    {
+        $categoryCollection = $this->createStub(CategoryCollection::class);
+        $categoryCollection->method('addAttributeToSelect')->willReturnSelf();
+        $categoryCollection->method('getIterator')->willReturn(new \ArrayIterator([]));
+
+        $catFactoryStub = $this->createStub(CategoryCollectionFactory::class);
+        $catFactoryStub->method('create')->willReturn($categoryCollection);
+
+        $queriedTables = [];
+        $capturedWhere = [];
+        $selectStub = $this->createStub(\Magento\Framework\DB\Select::class);
+        $selectStub->method('from')->willReturnCallback(
+            function (mixed $name) use ($selectStub, &$queriedTables): \Magento\Framework\DB\Select {
+                $tbl = is_string($name) ? $name : (string) reset($name);
+                $queriedTables[] = $tbl;
+                return $selectStub;
+            }
+        );
+        $selectStub->method('join')->willReturnSelf();
+        $selectStub->method('where')->willReturnCallback(
+            function (
+                string $cond,
+                mixed $value = null
+            ) use (
+                $selectStub,
+                &$queriedTables,
+                &$capturedWhere
+            ): \Magento\Framework\DB\Select {
+                $capturedWhere[] = [end($queriedTables), $cond, $value];
+                return $selectStub;
+            }
+        );
+        $selectStub->method('order')->willReturnSelf();
+        $selectStub->method('limit')->willReturnSelf();
+
+        $legacyRows = [];
+        for ($catId = 10; $catId < 70; $catId++) {
+            $legacyRows[] = ['product_id' => 77, 'category_id' => $catId, 'position' => $catId * 2];
+        }
+
+        $connectionStub = $this->createStub(\Magento\Framework\DB\Adapter\AdapterInterface::class);
+        $connectionStub->method('select')->willReturn($selectStub);
+        $connectionStub->method('isTableExists')->willReturnCallback(
+            static fn(string $table): bool => $table === 'catalog_category_product'
+        );
+        $connectionStub->method('fetchAll')->willReturnCallback(
+            static function () use (&$queriedTables, $legacyRows): array {
+                return end($queriedTables) === 'catalog_category_product' ? $legacyRows : [];
+            }
+        );
+
+        $resourceStub = $this->createStub(\Magento\Framework\App\ResourceConnection::class);
+        $resourceStub->method('getConnection')->willReturn($connectionStub);
+        $resourceStub->method('getTableName')->willReturnArgument(0);
+
+        $this->isSalableStub->method('execute')->willReturn(true);
+        $this->salableQtyStub->method('execute')->willReturn(5.0);
+
+        $mapper = new ProductDataMapper(
+            $catFactoryStub,
+            $this->stockRegistryStub,
+            $this->isSalableStub,
+            $this->salableQtyStub,
+            $this->storeManagerStub,
+            $this->loggerStub,
+            $resourceStub
+        );
+
+        $product = new class extends Product {
+            public function __construct()
+            {
+            }
+            public function getId()
+            {
+                return 77;
+            }
+            public function getSku()
+            {
+                return 'CAP-POS-77';
+            }
+            public function getName()
+            {
+                return 'Many Categories Product';
+            }
+            public function getPrice()
+            {
+                return 10.0;
+            }
+            public function getSpecialPrice()
+            {
+                return null;
+            }
+            public function getTierPrices()
+            {
+                return [];
+            }
+            public function getCategoryIds()
+            {
+                return [];
+            }
+            public function getImage()
+            {
+                return '';
+            }
+            public function getMediaGalleryEntries()
+            {
+                return [];
+            }
+            public function getUrlKey()
+            {
+                return 'many-categories-product';
+            }
+            public function getCreatedAt()
+            {
+                return '2026-01-01 00:00:00';
+            }
+        };
+
+        $mapper->prefetchForProducts([77], 1);
+        $doc = $mapper->map($product);
+
+        $this->assertSame(4, $doc['visibility']);
+        $this->assertCount(60, $doc['category_ids']);
+        $posKeys = array_filter(
+            array_keys($doc),
+            static fn(string $key): bool => str_starts_with($key, 'cat_pos_')
+        );
+        $this->assertCount(50, $posKeys);
+        $this->assertSame(20, $doc['cat_pos_10']);
+        $this->assertArrayNotHasKey('cat_pos_69', $doc);
+
+        $hasStoreIdFilterOnLegacy = false;
+        foreach ($capturedWhere as [$tbl, $cond, $val]) {
+            if ($tbl === 'catalog_category_product' && $cond === 'store_id = ?') {
+                $hasStoreIdFilterOnLegacy = true;
+            }
+        }
+        $this->assertFalse($hasStoreIdFilterOnLegacy);
+    }
+
+    public function testMapExportsDynamicAttributesWithoutBreakingCoreColorSizeBrand(): void
+    {
+        $resolverMock = $this->createMock(\MageCopilot\EdgeSync\Service\DynamicAttributeResolver::class);
+        $resolverMock->method('resolveAttributes')->willReturn([
+            [
+                'attribute_code' => 'material',
+                'field_name' => 'attr_material',
+                'frontend_input' => 'multiselect',
+                'typesense_type' => 'string[]',
+                'is_filterable' => 1,
+                'is_searchable' => true,
+                'search_weight' => 3,
+                'store_label' => 'Material',
+            ],
+            [
+                'attribute_code' => 'is_organic',
+                'field_name' => 'attr_is_organic',
+                'frontend_input' => 'boolean',
+                'typesense_type' => 'bool',
+                'is_filterable' => 1,
+                'is_searchable' => false,
+                'search_weight' => 1,
+                'store_label' => 'Organic',
+            ],
+            [
+                'attribute_code' => 'voltage',
+                'field_name' => 'attr_voltage',
+                'frontend_input' => 'decimal',
+                'typesense_type' => 'float',
+                'is_filterable' => 1,
+                'is_searchable' => false,
+                'search_weight' => 1,
+                'store_label' => 'Voltage',
+            ],
+            [
+                'attribute_code' => 'color',
+                'field_name' => 'attr_color',
+                'frontend_input' => 'select',
+                'typesense_type' => 'string[]',
+                'is_filterable' => 1,
+                'is_searchable' => true,
+                'search_weight' => 2,
+                'store_label' => 'Color',
+            ],
+        ]);
+        $resolverMock->expects($this->once())->method('resetRuntimeCache');
+
+        $mapper = new ProductDataMapper(
+            $this->categoryCollectionFactoryStub,
+            $this->stockRegistryStub,
+            $this->isSalableStub,
+            $this->salableQtyStub,
+            $this->storeManagerStub,
+            $this->loggerStub,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $resolverMock
+        );
+
+        $product = new class extends Product {
+            public function __construct()
+            {
+            }
+            public function getId()
+            {
+                return 81;
+            }
+            public function getSku()
+            {
+                return 'DYN-ATTR-81';
+            }
+            public function getName()
+            {
+                return 'Dynamic Attr Jacket';
+            }
+            public function getPrice()
+            {
+                return 120.0;
+            }
+            public function getSpecialPrice()
+            {
+                return null;
+            }
+            public function getTierPrices()
+            {
+                return [];
+            }
+            public function getCategoryIds()
+            {
+                return [14];
+            }
+            public function getImage()
+            {
+                return '';
+            }
+            public function getMediaGalleryEntries()
+            {
+                return [];
+            }
+            public function getUrlKey()
+            {
+                return 'dynamic-attr-jacket';
+            }
+            public function getCreatedAt()
+            {
+                return '2026-01-01 00:00:00';
+            }
+            public function getAttributeText($attributeCode)
+            {
+                return match ($attributeCode) {
+                    'color' => 'Navy',
+                    'size' => 'L',
+                    'manufacturer' => 'Acme',
+                    'material' => ['Cotton', 'Polyester'],
+                    default => false,
+                };
+            }
+        };
+        $product->setData('is_organic', '1');
+        $product->setData('voltage', '220.5');
+
+        $this->isSalableStub->method('execute')->willReturn(true);
+        $this->salableQtyStub->method('execute')->willReturn(12.0);
+
+        $doc = $mapper->map($product);
+
+        $this->assertSame('Navy', $doc['color']);
+        $this->assertSame('L', $doc['size']);
+        $this->assertSame('Acme', $doc['brand']);
+        $this->assertArrayNotHasKey('attr_color', $doc);
+        $this->assertSame(['Cotton', 'Polyester'], $doc['attr_material']);
+        $this->assertTrue($doc['attr_is_organic']);
+        $this->assertSame(220.5, $doc['attr_voltage']);
+
+        $mapper->resetRuntimeCache();
+    }
+
+    public function testPrefetchUrlRewritesBatchesOneQueryPerPageAndExportsTaxInclusivePrices(): void
+    {
+        $queriedTables = [];
+        $selectStub = $this->createStub(\Magento\Framework\DB\Select::class);
+        $selectStub->method('from')->willReturnCallback(
+            function (mixed $name) use ($selectStub, &$queriedTables): \Magento\Framework\DB\Select {
+                $tbl = is_string($name) ? $name : (string) reset($name);
+                $queriedTables[] = $tbl;
+                return $selectStub;
+            }
+        );
+        $selectStub->method('join')->willReturnSelf();
+        $selectStub->method('where')->willReturnSelf();
+        $selectStub->method('order')->willReturnSelf();
+        $selectStub->method('limit')->willReturnSelf();
+
+        $connectionMock = $this->createStub(\Magento\Framework\DB\Adapter\AdapterInterface::class);
+        $connectionMock->method('select')->willReturn($selectStub);
+        $connectionMock->method('isTableExists')->willReturnCallback(
+            static fn(string $table): bool => $table === 'url_rewrite'
+        );
+        $connectionMock->method('fetchAll')->willReturnCallback(
+            static function () use (&$queriedTables): array {
+                if (end($queriedTables) !== 'url_rewrite') {
+                    return [];
+                }
+                return [
+                    [
+                        'entity_id' => 91,
+                        'request_path' => 'gear/hydraulics/ball-valve.html',
+                        'metadata' => '{"category_id":"3"}',
+                    ],
+                    [
+                        'entity_id' => 91,
+                        'request_path' => 'ball-valve.html',
+                        'metadata' => null,
+                    ],
+                    [
+                        'entity_id' => 92,
+                        'request_path' => '/pumps/submersible-pump.html',
+                        'metadata' => '{"category_id":"5"}',
+                    ],
+                ];
+            }
+        );
+
+        $resourceStub = $this->createStub(\Magento\Framework\App\ResourceConnection::class);
+        $resourceStub->method('getConnection')->willReturn($connectionMock);
+        $resourceStub->method('getTableName')->willReturnArgument(0);
+
+        $taxResolverMock = $this->createMock(\MageCopilot\EdgeSync\Service\StoreTaxRateResolver::class);
+        $taxResolverMock->method('calculatePriceInclTax')->willReturnCallback(
+            static fn(float $amount, int $taxClassId, int $storeId): float =>
+                $taxClassId === 2 ? (float) round($amount * 1.21, 2) : $amount
+        );
+        $taxResolverMock->expects($this->once())->method('resetRuntimeCache');
+
+        $this->isSalableStub->method('execute')->willReturn(true);
+        $this->salableQtyStub->method('execute')->willReturn(8.0);
+
+        $mapper = new ProductDataMapper(
+            $this->categoryCollectionFactoryStub,
+            $this->stockRegistryStub,
+            $this->isSalableStub,
+            $this->salableQtyStub,
+            $this->storeManagerStub,
+            $this->loggerStub,
+            $resourceStub,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $taxResolverMock
+        );
+
+        $makeProduct = static fn(int $id, string $sku, float $price, ?float $special, int $taxClass): Product =>
+            new class($id, $sku, $price, $special, $taxClass) extends Product {
+                public function __construct(
+                    private int $idVal,
+                    private string $skuVal,
+                    private float $priceVal,
+                    private ?float $specialVal,
+                    private int $taxClassVal
+                ) {
+                    $this->setData('tax_class_id', $this->taxClassVal);
+                }
+                public function getId()
+                {
+                    return $this->idVal;
+                }
+                public function getSku()
+                {
+                    return $this->skuVal;
+                }
+                public function getName()
+                {
+                    return $this->skuVal;
+                }
+                public function getPrice()
+                {
+                    return $this->priceVal;
+                }
+                public function getSpecialPrice()
+                {
+                    return $this->specialVal;
+                }
+                public function getTierPrices()
+                {
+                    return [];
+                }
+                public function getCategoryIds()
+                {
+                    return [];
+                }
+                public function getImage()
+                {
+                    return '';
+                }
+                public function getMediaGalleryEntries()
+                {
+                    return [];
+                }
+                public function getUrlKey()
+                {
+                    return strtolower($this->skuVal);
+                }
+                public function getCreatedAt()
+                {
+                    return '2026-01-01 00:00:00';
+                }
+            };
+
+        $p91 = $makeProduct(91, 'VALVE-91', 100.0, 80.0, 2);
+        $p92 = $makeProduct(92, 'PUMP-92', 200.0, null, 0);
+
+        $mapper->prefetchForProducts([91, 92], 1);
+        $doc91 = $mapper->map($p91);
+        $doc92 = $mapper->map($p92);
+
+        // Product 91 prefers canonical metadata=null path; product 92 uses category path stripped of leading slash
+        $this->assertSame('ball-valve.html', $doc91['url_path']);
+        $this->assertSame('pumps/submersible-pump.html', $doc92['url_path']);
+
+        // Tax class & tax-inclusive prices
+        $this->assertSame(2, $doc91['tax_class_id']);
+        $this->assertSame(121.0, $doc91['price_incl_tax']);
+        $this->assertSame(96.8, $doc91['special_price_incl_tax']);
+        $this->assertSame(0, $doc92['tax_class_id']);
+        $this->assertSame(200.0, $doc92['price_incl_tax']);
+        $this->assertNull($doc92['special_price_incl_tax']);
+
+        $this->assertSame(1, array_count_values($queriedTables)['url_rewrite'] ?? 0);
+
+        $mapper->resetBatchCaches();
+        $fallbackDoc = $mapper->map($p91);
+        $this->assertSame('valve-91', $fallbackDoc['url_path']);
+
+        $mapper->resetRuntimeCache();
+    }
+
+    public function testPrefetchSharedCatalogGroupsExportsWhenTablesExistAndSkipsWhenAbsent(): void
+    {
+        $queriedTables = [];
+        $selectStub = $this->createStub(\Magento\Framework\DB\Select::class);
+        $selectStub->method('from')->willReturnCallback(
+            function (mixed $name) use ($selectStub, &$queriedTables): \Magento\Framework\DB\Select {
+                $tbl = is_string($name) ? $name : (string) reset($name);
+                $queriedTables[] = $tbl;
+                return $selectStub;
+            }
+        );
+        $selectStub->method('join')->willReturnSelf();
+        $selectStub->method('where')->willReturnSelf();
+        $selectStub->method('order')->willReturnSelf();
+        $selectStub->method('limit')->willReturnSelf();
+
+        $tablesExist = false;
+        $connectionStub = $this->createStub(\Magento\Framework\DB\Adapter\AdapterInterface::class);
+        $connectionStub->method('select')->willReturn($selectStub);
+        $connectionStub->method('isTableExists')->willReturnCallback(
+            static function (string $table) use (&$tablesExist): bool {
+                if (!$tablesExist) {
+                    return false;
+                }
+                return in_array($table, ['shared_catalog_product_item', 'shared_catalog'], true);
+            }
+        );
+        $connectionStub->method('fetchAll')->willReturnCallback(
+            static function () use (&$queriedTables): array {
+                if (end($queriedTables) === 'shared_catalog_product_item') {
+                    return [
+                        ['sku' => 'B2B-SHARED-1', 'customer_group_id' => 4],
+                        ['sku' => 'B2B-SHARED-1', 'customer_group_id' => 2],
+                    ];
+                }
+                return [];
+            }
+        );
+
+        $resourceStub = $this->createStub(\Magento\Framework\App\ResourceConnection::class);
+        $resourceStub->method('getConnection')->willReturn($connectionStub);
+        $resourceStub->method('getTableName')->willReturnArgument(0);
+
+        $this->isSalableStub->method('execute')->willReturn(true);
+        $this->salableQtyStub->method('execute')->willReturn(10.0);
+
+        $mapper = new ProductDataMapper(
+            $this->categoryCollectionFactoryStub,
+            $this->stockRegistryStub,
+            $this->isSalableStub,
+            $this->salableQtyStub,
+            $this->storeManagerStub,
+            $this->loggerStub,
+            $resourceStub
+        );
+
+        $product = new class extends Product {
+            public function __construct()
+            {
+            }
+            public function getId()
+            {
+                return 301;
+            }
+            public function getSku()
+            {
+                return 'B2B-SHARED-1';
+            }
+            public function getName()
+            {
+                return 'B2B Shared Valve';
+            }
+            public function getPrice()
+            {
+                return 150.0;
+            }
+            public function getSpecialPrice()
+            {
+                return null;
+            }
+            public function getTierPrices()
+            {
+                return [];
+            }
+            public function getCategoryIds()
+            {
+                return [];
+            }
+            public function getImage()
+            {
+                return '';
+            }
+            public function getMediaGalleryEntries()
+            {
+                return [];
+            }
+            public function getUrlKey()
+            {
+                return 'b2b-shared-valve';
+            }
+            public function getCreatedAt()
+            {
+                return '2026-01-01 00:00:00';
+            }
+        };
+
+        // Case 1: Open Source / Mage-OS (shared_catalog tables absent)
+        $mapper->prefetchForProducts([301], 1, ['B2B-SHARED-1']);
+        $docAbsent = $mapper->map($product);
+        $this->assertArrayNotHasKey('allowed_customer_groups', $docAbsent);
+
+        // Case 2: Adobe Commerce B2B (shared_catalog tables present after runtime reset)
+        $tablesExist = true;
+        $mapper->resetRuntimeCache();
+        $mapper->prefetchForProducts([301], 1, ['B2B-SHARED-1']);
+        $docPresent = $mapper->map($product);
+        $this->assertSame([2, 4], $docPresent['allowed_customer_groups']);
+    }
 }

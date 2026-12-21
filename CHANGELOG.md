@@ -5,6 +5,19 @@ All notable changes to `magecopilot/module-edge-sync` will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-21
+
+### Added
+- **Catalog Visibility, Anchor Inheritance, and Visual Merchandising Positions (`ProductSchema`, `ProductDataMapper`)**: Added `visibility` (`int32`, facetable) and `cat_pos_.*` (`int32`, optional) schema fields; added batch `prefetchCategoryIndex()` across `catalog_category_product_index_store{X}` (with `catalog_category_product_index` and `catalog_category_product` fallbacks) to export inherited anchor categories (`is_anchor = 1`) and cap per-category commercial positions at 50 per document; added `is_anchor` to `CategorySaveCommitAfterObserver::INDEXABLE_ATTRIBUTES`.
+- **Dynamic EAV Attribute Discovery & Search Weights (`Service\DynamicAttributeResolver`, `Model\Config`)**: Added Admin configuration under `magecopilot_edgesync/catalog` (`auto_discover_filterable_attributes`, `extra_facet_attributes`, `excluded_attributes`) and resolved store-scoped filterable/searchable EAV attributes into `attr_*` Typesense fields (`string`, `string[]`, `bool`, `float`) without altering legacy top-level `color`, `size`, and `brand` fields.
+- **Canonical URL Rewrites & Tax-Inclusive Pricing (`Service\StoreTaxRateResolver`, `ProductDataMapper`)**: Added batch `prefetchUrlRewrites()` on `url_rewrite` (`entity_type = 'product'`, preferring canonical `metadata IS NULL`/`[]` rows with fallback to `url_key`), plus cached per-store/per-tax-class calculation (`tax_class_id`, `price_incl_tax`, `special_price_incl_tax`).
+- **Adobe Commerce B2B Shared Catalogs & Review CDC (`Observer\ReviewSaveCommitAfterObserver`)**: Added optional `allowed_customer_groups` (`int32[]`, facetable) populated in batch when `shared_catalog_product_item` and `shared_catalog` exist (zero overhead on Open Source / Mage-OS); registered `review_save_commit_after` and `review_delete_commit_after` observers to dispatch incremental product delta syncs via `ProductDeltaDispatcher`.
+- **Lightweight Category Index for Multi-Entity Search (`Model\Schema\CategorySchema`, `Service\CategoryIndexerService`)**: Added `categories` collection sync integrated into `IndexerService::reindexAll()` and `CategorySaveCommitAfterObserver`, with batch `url_rewrite` prefetch (`entity_type = 'category'`, `category_url_suffix` fallback) and Scoped Search Key compatibility fields (`store_ids`, `is_in_stock`, and `allowed_customer_groups` when Shared Catalog is installed), including automatic schema recreation when legacy collections lack Scoped Key fields.
+- **Unit & DI Wiring Coverage**: Added `CategoryIndexerServiceTest`, `CategorySchemaTest`, `DynamicAttributeResolverTest`, `StoreTaxRateResolverTest`, `ReviewSaveCommitAfterObserverTest`, plus expanded tests in `ProductSchemaTest`, `ProductDataMapperTest`, `CategorySaveCommitAfterObserverTest`, `ConfigTest`, and `ConsumerDiWiringTest`.
+
+### Fixed
+- **MariaDB/MySQL Portable `url_rewrite` Ordering (`ProductDataMapper`)**: Replaced raw SQL expression ordering `metadata IS NULL DESC` with portable `order('url_rewrite_id ASC')` while preserving canonical metadata prioritization in PHP.
+
 ## [1.3.0] - 2026-12-19
 
 ### Added
