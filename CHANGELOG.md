@@ -5,6 +5,14 @@ All notable changes to `magecopilot/module-edge-sync` will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-23
+
+### Changed
+- **Zero-Inflation SRP Modularization (`IndexerService` & `ProductDataMapper`)**: Decomposed `Service/IndexerService.php` (`1,181` -> `378` lines) into 4 single-responsibility collaborators under `Service/Indexer/` (`CollectionAliasManager`, `StorePartitionManager`, `ProductBatchSyncRunner`, `DeltaChangelogTracker`) and `Service/ProductDataMapper.php` (`2,424` -> `356` lines) into 12 cohesive collaborators under `Service/Mapper/`, preserving all DI contracts, runtime cache resets, and Typesense document parity.
+
+### Added
+- **Composite Product Mapping Regression Coverage (`CompositeProductMapperTest`)**: Added explicit unit test coverage for `configurable`, `bundle`, and `grouped` product resolution alongside live Blue-Green rebuild (`40,067` products) and RabbitMQ delta validation.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added
