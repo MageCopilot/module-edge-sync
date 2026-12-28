@@ -114,11 +114,11 @@ class ConsumerTest extends TestCase
 
         $this->isSalableMock->expects($this->exactly(500))
             ->method('execute')
-            ->with($this->isString(), 3)
+            ->with($this->callback(static fn (mixed $v): bool => is_string($v)), 3)
             ->willReturn(true);
         $this->salableQtyMock->expects($this->exactly(500))
             ->method('execute')
-            ->with($this->isString(), 3)
+            ->with($this->callback(static fn (mixed $v): bool => is_string($v)), 3)
             ->willReturn(12.0);
 
         $beforeMs = (int) round(microtime(true) * 1000) - 5;
@@ -174,7 +174,7 @@ class ConsumerTest extends TestCase
                 PoisonMessageException::CODE_MALFORMED_PAYLOAD,
                 null,
                 null,
-                $this->isString(),
+                $this->callback(static fn (mixed $v): bool => is_string($v)),
                 $raw
             );
 

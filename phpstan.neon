@@ -3,6 +3,7 @@ parameters:
     paths:
         - .
     excludePaths:
+        - vendor/*
         - Test/*
         - Service/CatalogSeederService.php
         - Service/Seeder/*
