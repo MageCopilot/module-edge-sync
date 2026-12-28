@@ -2,6 +2,7 @@
 
 [![License: OSL-3.0](https://img.shields.io/badge/License-OSL--3.0-blue.svg)](https://opensource.org/licenses/OSL-3.0)
 [![Packagist](https://img.shields.io/packagist/v/magecopilot/module-edge-sync.svg)](https://packagist.org/packages/magecopilot/module-edge-sync)
+[![CI](https://github.com/MageCopilot/module-edge-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/MageCopilot/module-edge-sync/actions/workflows/ci.yml)
 
 Enterprise catalog synchronization and change data capture (CDC) engine for Magento 2, Adobe Commerce, and Mage-OS, designed to feed in-memory Typesense clusters with minimal database overhead.
 

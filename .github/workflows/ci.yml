@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-and-unit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.2', '8.3', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: graycoreio/github-actions-magento2/setup-magento@v10.0.0
+        with:
+          php-version: ${{ matrix.php }}
+          mode: extension
+          magento_repository: https://mirror.mage-os.org/
+          composer_auth: ${{ secrets.COMPOSER_AUTH }}
+      - name: Validate composer.json
+        run: composer validate --strict
+      - name: Run PHPUnit 12
+        run: ../magento2/vendor/bin/phpunit --bootstrap ../magento2/dev/tests/unit/framework/bootstrap.php Test/Unit
+      - name: Run PHPStan Level 7
+        uses: graycoreio/github-actions-magento2/phpstan@v10.0.0
+        with:
+          path: Api Block Console Controller Cron Exception Model Observer Plugin Service Setup
+          level: 7
+          error_format: github
+      - name: Run Magento Coding Standard
+        uses: graycoreio/github-actions-magento2/coding-standard@v10.0.0
+        with:
+          path: .
+          composer_auth: ${{ secrets.COMPOSER_AUTH }}
+
+  ecosystem-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.versions.outputs.matrix }}
+    steps:
+      - uses: graycoreio/github-actions-magento2/supported-version@v10.0.0
+        id: versions
+        with:
+          project: mage-os
+
+  magento-matrix:
+    needs: ecosystem-matrix
+    uses: graycoreio/github-actions-magento2/.github/workflows/check-extension.yaml@v10.0.0
+    with:
+      path: .
+      magento_repository: https://mirror.mage-os.org/
+      matrix: ${{ needs.ecosystem-matrix.outputs.matrix }}
+      fail-fast: false
+    secrets:
+      composer_auth: ${{ secrets.COMPOSER_AUTH }}

@@ -86,6 +86,7 @@
                 <item name="magecopilot_sku_charset_report" xsi:type="object">MageCopilot\EdgeSync\Console\Command\SkuCharsetReportCommand</item>
                 <item name="magecopilot_edgesync_feed_export" xsi:type="object">MageCopilot\EdgeSync\Console\Command\ExportFeedCommand</item>
                 <item name="magecopilot_typesense_mview_ensure" xsi:type="object">MageCopilot\EdgeSync\Console\Command\MviewEnsureCommand</item>
+                <item name="magecopilot_typesense_sync_branding" xsi:type="object">MageCopilot\EdgeSync\Console\Command\SyncBrandingCommand</item>
             </argument>
         </arguments>
     </type>
@@ -171,6 +172,24 @@
     <type name="MageCopilot\EdgeSync\Controller\Adminhtml\Product\SurgicalSync">
         <arguments>
             <argument name="telemetryProvider" xsi:type="object">MageCopilot\EdgeSync\Api\PipelineTelemetryProviderInterface</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Service\StorefrontBrandingPublisher">
+        <arguments>
+            <argument name="brandingConfig" xsi:type="object">MageCopilot\EdgeSync\Model\BrandingConfig</argument>
+            <argument name="config" xsi:type="object">MageCopilot\EdgeSync\Model\Config</argument>
+            <argument name="typesenseClient" xsi:type="object">MageCopilot\EdgeSync\Model\Client\TypesenseClient</argument>
+            <argument name="schema" xsi:type="object">MageCopilot\EdgeSync\Model\Schema\StorefrontConfigSchema</argument>
+            <argument name="storeManager" xsi:type="object">Magento\Store\Model\StoreManagerInterface</argument>
+            <argument name="logger" xsi:type="object">Psr\Log\LoggerInterface</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Observer\StorefrontBrandingConfigSaveObserver">
+        <arguments>
+            <argument name="publisher" xsi:type="object">MageCopilot\EdgeSync\Service\StorefrontBrandingPublisher</argument>
+            <argument name="logger" xsi:type="object">Psr\Log\LoggerInterface</argument>
         </arguments>
     </type>
 </config>

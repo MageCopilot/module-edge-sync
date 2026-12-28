@@ -20,6 +20,11 @@
                 <chunk_size>100</chunk_size>
                 <massive_batch_threshold>5000</massive_batch_threshold>
             </mview>
+            <storefront_branding>
+                <enabled>0</enabled>
+                <preset>default</preset>
+                <hero_variant>tech_showcase</hero_variant>
+            </storefront_branding>
         </magecopilot_edgesync>
     </default>
 </config>
