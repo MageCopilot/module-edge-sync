@@ -5,6 +5,15 @@ All notable changes to `magecopilot/module-edge-sync` will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-29
+
+### Added
+- **Admin Storefront Branding Sync (`StorefrontBrandingPublisher`, `Model\BrandingConfig`, `StorefrontConfigSchema`)**: Added Magento Admin configuration (`magecopilot_edgesync/storefront_branding`), CLI command (`bin/magento magecopilot:edgesync:sync-branding`), and config-save observer (`StorefrontBrandingConfigSaveObserver`) to upsert or delete per-store branding overrides directly in the Typesense `storefront_config` collection without redeploying the Edge storefront.
+- **Mage-OS & Graycore GitHub Actions CI (`.github/workflows/ci.yml`)**: Added automated CI running `composer validate --strict`, Magento Coding Standard, PHPUnit unit tests, `setup:di:compile`, and PHPStan Level 7 with `bitexpert/phpstan-magento` across Magento Open Source 2.4.7-p4 (PHP 8.2) and 2.4.8-p3 (PHP 8.3), plus unit test coverage (`StorefrontBrandingPublisherTest`, `StorefrontBrandingConfigSaveObserverTest`, `SyncBrandingCommandTest`).
+
+### Fixed
+- **PHPStan Level 7 & Magento Extension Hygiene**: Normalized list inputs in `ProductIndexer` and `MviewChangelogDispatcher`, guarded `json_encode` payloads for cURL in `SurgicalSync` and `EmbeddingService`, guaranteed cache initialization in `ProductEngagementResolver`, escaped XML strings safely in `TypesenseFeedExporterService`, removed `Currency::load()` in `CurrencyRateResolver`, and replaced `$category->getResource()` with direct `CategoryResource` injection in `CategorySaveCommitAfterObserver`.
+
 ## [1.4.1] - 2026-12-23
 
 ### Changed
