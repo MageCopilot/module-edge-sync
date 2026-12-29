@@ -7,11 +7,11 @@ use MageCopilot\EdgeSync\Model\Config;
 use MageCopilot\EdgeSync\Service\CategoryIndexerService;
 use MageCopilot\EdgeSync\Service\ProductDeltaDispatcher;
 use Magento\Catalog\Model\Category;
+use Magento\Catalog\Model\ResourceModel\Category as CategoryResource;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\Event\Observer;
 use Magento\Framework\Event\ObserverInterface;
-use Magento\Framework\Model\ResourceModel\AbstractResource;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -35,13 +35,15 @@ class CategorySaveCommitAfterObserver implements ObserverInterface
      * @param ProductDeltaDispatcher $deltaDispatcher
      * @param LoggerInterface $logger
      * @param CategoryIndexerService|null $categoryIndexerService
+     * @param CategoryResource|null $categoryResource
      */
     public function __construct(
         private readonly Config $config,
         private readonly ResourceConnection $resourceConnection,
         private readonly ProductDeltaDispatcher $deltaDispatcher,
         private readonly LoggerInterface $logger,
-        private readonly ?CategoryIndexerService $categoryIndexerService = null
+        private readonly ?CategoryIndexerService $categoryIndexerService = null,
+        private readonly ?CategoryResource $categoryResource = null
     ) {
     }
 
@@ -83,28 +85,25 @@ class CategorySaveCommitAfterObserver implements ObserverInterface
 
         try {
             $connection = $this->resourceConnection->getConnection();
-            if ($isMove && $connection->getTransactionLevel() > 0) {
-                $resource = $category->getResource();
-                if ($resource instanceof AbstractResource) {
-                    $resource->addCommitCallback(function () use (
-                        $category,
+            if ($isMove && $connection->getTransactionLevel() > 0 && $this->categoryResource !== null) {
+                $this->categoryResource->addCommitCallback(function () use (
+                    $category,
+                    $categoryId,
+                    $categoryPath,
+                    $resolveTree,
+                    $changedProductIds,
+                    $reason
+                ): void {
+                    $this->syncCategoryDocument($category);
+                    $this->dispatchAffectedProducts(
                         $categoryId,
                         $categoryPath,
                         $resolveTree,
                         $changedProductIds,
                         $reason
-                    ): void {
-                        $this->syncCategoryDocument($category);
-                        $this->dispatchAffectedProducts(
-                            $categoryId,
-                            $categoryPath,
-                            $resolveTree,
-                            $changedProductIds,
-                            $reason
-                        );
-                    });
-                    return;
-                }
+                    );
+                });
+                return;
             }
 
             if ($isMove || $changedAttributes) {

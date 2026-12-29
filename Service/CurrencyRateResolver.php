@@ -43,7 +43,8 @@ class CurrencyRateResolver
         }
 
         try {
-            $base = $this->currencyFactory->create()->load($baseCurrencyCode);
+            $base = $this->currencyFactory->create();
+            $base->setData('currency_code', $baseCurrencyCode);
             $rate = (float) $base->getRate($targetCurrencyCode);
             return $this->rateCache[$key] = ($rate > 0.0 ? $rate : 1.0);
         } catch (\Throwable) {
