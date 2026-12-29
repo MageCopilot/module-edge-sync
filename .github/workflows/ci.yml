@@ -28,12 +28,6 @@ jobs:
           magento_directory: .
       - name: Install composer dependencies
         run: composer config repositories.mageos-mirror composer https://mirror.mage-os.org/ && composer install --no-interaction --prefer-dist
-      - name: Run PHPStan Level 7
-        uses: graycoreio/github-actions-magento2/phpstan@v10.0.0
-        with:
-          working-directory: .
-          level: 7
-          error_format: github
       - name: Run Magento Coding Standard
         uses: graycoreio/github-actions-magento2/coding-standard@v10.0.0
         with:
@@ -80,3 +74,18 @@ jobs:
         uses: graycoreio/github-actions-magento2/setup-di-compile@v10.0.0
         with:
           path: ${{ steps.setup-magento.outputs.path }}
+      - name: Generate PHPStan CI Config
+        if: matrix.php == '8.3'
+        run: |
+          cat << 'EOF' > "${{ runner.temp }}/phpstan-edgesync.neon"
+          includes:
+              - ${{ steps.setup-magento.outputs.path }}/vendor/bitexpert/phpstan-magento/extension.neon
+              - ${{ steps.setup-magento.outputs.path }}/vendor/${{ steps.require-extension.outputs.package_name }}/phpstan.neon
+          EOF
+      - name: Run PHPStan Level 7
+        if: matrix.php == '8.3'
+        uses: graycoreio/github-actions-magento2/phpstan@v10.0.0
+        with:
+          working-directory: ${{ steps.setup-magento.outputs.path }}
+          configuration: ${{ runner.temp }}/phpstan-edgesync.neon
+          error_format: github

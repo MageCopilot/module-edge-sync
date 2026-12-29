@@ -99,7 +99,7 @@ class ProductIndexer implements IndexerActionInterface, MviewActionInterface
      */
     public function executeList(array $ids): void
     {
-        $this->indexerService->reindexList($ids);
+        $this->indexerService->reindexList(array_values($ids));
     }
 
     /**

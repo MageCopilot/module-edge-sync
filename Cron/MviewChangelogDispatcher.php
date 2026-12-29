@@ -366,7 +366,7 @@ class MviewChangelogDispatcher
             ->limit($limit);
 
         $rows = $connection->fetchAll($select);
-        return $this->collectWatermarkRows($rows, $versionColumn, $entityColumn, $watermark);
+        return $this->collectWatermarkRows(array_values($rows), $versionColumn, $entityColumn, $watermark);
     }
 
     /**
@@ -403,7 +403,12 @@ class MviewChangelogDispatcher
             ->order('icl.version_id ASC')
             ->limit($limit);
 
-        return $this->collectWatermarkRows($connection->fetchAll($select), 'version_id', 'product_id', $watermark);
+        return $this->collectWatermarkRows(
+            array_values($connection->fetchAll($select)),
+            'version_id',
+            'product_id',
+            $watermark
+        );
     }
 
     /**
@@ -434,7 +439,12 @@ class MviewChangelogDispatcher
             ->order('ir.reservation_id ASC')
             ->limit($limit);
 
-        return $this->collectWatermarkRows($connection->fetchAll($select), 'reservation_id', 'product_id', $watermark);
+        return $this->collectWatermarkRows(
+            array_values($connection->fetchAll($select)),
+            'reservation_id',
+            'product_id',
+            $watermark
+        );
     }
 
     /**

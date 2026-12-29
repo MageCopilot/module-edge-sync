@@ -274,7 +274,7 @@ class SurgicalSync extends Action implements HttpGetActionInterface, HttpPostAct
             $endpoint = sprintf('https://api.cloudflare.com/client/v4/zones/%s/purge_cache', urlencode($zoneId));
             $payload = json_encode([
                 'tags' => [sprintf('product_%d', $productId), sprintf('sku_%s', $sku)]
-            ]);
+            ]) ?: '{}';
 
             $ch = curl_init($endpoint);
             curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'POST');

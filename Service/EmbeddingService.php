@@ -144,7 +144,7 @@ class EmbeddingService
             'model' => $this->config->getEmbeddingModel() ?: 'text-embedding-3-small',
             'input' => $text,
             'dimensions' => $dimensions
-        ]);
+        ]) ?: '{}';
 
         curl_setopt_array($ch, [
             CURLOPT_POST => true,
@@ -198,7 +198,7 @@ class EmbeddingService
                     ['text' => $text]
                 ]
             ]
-        ]);
+        ]) ?: '{}';
 
         curl_setopt_array($ch, [
             CURLOPT_POST => true,

@@ -97,6 +97,12 @@ class ProductEngagementResolver
                     continue;
                 }
                 $linkType = (int) $row['link_type_id'];
+                if (!isset($this->linkedProductsCache[$pid])) {
+                    $this->linkedProductsCache[$pid] = [
+                        'cross_sell_skus' => [],
+                        'up_sell_skus' => [],
+                    ];
+                }
                 if ($linkType === 5 && !in_array($sku, $this->linkedProductsCache[$pid]['cross_sell_skus'], true)) {
                     $this->linkedProductsCache[$pid]['cross_sell_skus'][] = $sku;
                 } elseif ($linkType === 4 && !in_array($sku, $this->linkedProductsCache[$pid]['up_sell_skus'], true)) {
