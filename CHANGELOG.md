@@ -5,6 +5,14 @@ All notable changes to `magecopilot/module-edge-sync` will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-31
+
+### Added
+- **Short-Window SKU & Parent Stock Coalescing (`Service\Stock\StockUpdateCoalescer`)**: Added leading-edge immediate AMQP publishing with trailing dirty markers (`mc_es_stk_pub_*`, `mc_es_stk_dirty_*`, `mc_es_stk_proc_*`), consumer stale-message skipping (`filterStaleSkusForConsumer()`), parent `child_stock_change` reindex coalescing (`filterParentsForReindex()`), and fail-open `CacheInterface` resilience wired into `InventoryReservationSyncPlugin`, `SourceItemsSaveSyncPlugin`, and `Model\Queue\Consumer`.
+- **Lightweight Watermark Stock Routing (`Service\Stock\WatermarkStockDispatcher`)**: Routed pure MSI `inventory_cl` and `inventory_reservation` watermark deltas in `Cron\MviewChangelogDispatcher` to the lightweight `magecopilot.inventory.stock_update` partial-update queue instead of full-document product reindexing (`magecopilot.edgesync.product`), with per-`stock_id` grouping across `inventory_reservation.stock_id` and `inventory_source_stock_link.stock_id`, independent product/stock watermark advancement, and `stock_skus` observability in `MviewChangelogDispatcher::execute()`.
+- **Dedicated Stock Sync Configuration (`Model\StockSyncConfig`)**: Added Admin configuration under `magecopilot_edgesync/mview` (`stock_coalesce_window_sec`, `parent_coalesce_window_sec`, `route_inventory_watermarks_to_stock_queue`, `stock_chunk_size`) with strict English defaults and clamping.
+- **Unit & Multi-Stock Regression Coverage**: Added `StockSyncConfigTest`, `StockUpdateCoalescerTest`, and `WatermarkStockDispatcherTest`, and expanded `InventoryReservationSyncPluginTest`, `SourceItemsSaveSyncPluginTest`, `ConsumerTest`, and `MviewChangelogDispatcherTest`.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

@@ -9,6 +9,7 @@ use MageCopilot\EdgeSync\Model\Config;
 use MageCopilot\EdgeSync\Model\Queue\Consumer;
 use MageCopilot\EdgeSync\Service\IndexerService;
 use MageCopilot\EdgeSync\Service\MviewSubscriptionManager;
+use MageCopilot\EdgeSync\Service\Stock\WatermarkStockDispatcher;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\DB\Select;
@@ -260,5 +261,158 @@ class MviewChangelogDispatcherTest extends TestCase
         $connectionMock->method('select')->willReturn($selectMock);
 
         return $connectionMock;
+    }
+
+    public function testExecuteRoutesPureInventoryDeltasToStockQueueWhileKeepingCatalogOnProductQueue(): void
+    {
+        $configStub = $this->createStub(Config::class);
+        $configStub->method('isEnabled')->willReturn(true);
+        $configStub->method('isMviewSafetyNetEnabled')->willReturn(true);
+        $configStub->method('getMviewDispatchLimit')->willReturn(500);
+        $configStub->method('getMviewChunkSize')->willReturn(100);
+
+        $this->subscriptionManagerStub->method('isChangelogTableReady')->willReturn(true);
+        $connectionMock = $this->createConnectionWithSelectSupport();
+        $connectionMock->method('isTableExists')->willReturn(true);
+        $connectionMock->method('fetchRow')->willReturn(['status' => 'idle', 'version_id' => '10']);
+
+        $this->flagManagerMock->method('getFlagData')
+            ->willReturnMap([
+                [MviewChangelogDispatcher::FLAG_MVIEW_CL_VERSION, '10'],
+                [MviewChangelogDispatcher::FLAG_INVENTORY_CL_VERSION, '20'],
+                [MviewChangelogDispatcher::FLAG_RESERVATION_ID, '30'],
+            ]);
+
+        $connectionMock->method('fetchAll')->willReturn([
+            ['version_id' => '12', 'entity_id' => '101'],
+        ]);
+
+        $stockDispatcherMock = $this->createMock(WatermarkStockDispatcher::class);
+        $stockDispatcherMock->expects($this->once())->method('isRoutingEnabled')->willReturn(true);
+        $stockDispatcherMock->expects($this->once())
+            ->method('dispatchChangelogDeltas')
+            ->with(
+                $connectionMock,
+                20,
+                30,
+                'inventory_cl',
+                'inventory_source_item',
+                'inventory_source_stock_link',
+                'inventory_reservation',
+                500
+            )
+            ->willReturn([
+                'status' => 'ok',
+                'total_skus' => 2,
+                'skipped_fresh' => 0,
+                'published_chunks' => 1,
+                'new_inv_version' => 25,
+                'new_res_id' => 35,
+            ]);
+
+        $this->publisherMock->expects($this->once())
+            ->method('publish')
+            ->with(
+                Consumer::TOPIC_PRODUCT_SYNC,
+                $this->callback(static fn (string $raw): bool => (json_decode($raw, true)['ids'] ?? []) === [101])
+            );
+
+        $savedFlags = [];
+        $this->flagManagerMock->expects($this->exactly(3))
+            ->method('saveFlag')
+            ->willReturnCallback(static function (string $code, string $val) use (&$savedFlags): void {
+                $savedFlags[$code] = $val;
+            });
+
+        $dispatcher = new MviewChangelogDispatcher(
+            $configStub,
+            $this->resourceConnectionMock,
+            $this->flagManagerMock,
+            $this->subscriptionManagerStub,
+            $this->indexerServiceMock,
+            $this->transientBufferMock,
+            $this->loggerStub,
+            $this->publisherMock,
+            null,
+            $stockDispatcherMock
+        );
+
+        $result = $dispatcher->execute();
+
+        $this->assertSame('ok', $result['status']);
+        $this->assertSame(1, $result['unique_ids']);
+        $this->assertSame(2, $result['stock_skus']);
+        $this->assertSame(2, $result['published_chunks']);
+        $this->assertSame([
+            MviewChangelogDispatcher::FLAG_MVIEW_CL_VERSION => '12',
+            MviewChangelogDispatcher::FLAG_INVENTORY_CL_VERSION => '25',
+            MviewChangelogDispatcher::FLAG_RESERVATION_ID => '35',
+        ], $savedFlags);
+    }
+
+    public function testExecuteDoesNotAdvanceInventoryWatermarksWhenStockDispatchFails(): void
+    {
+        $configStub = $this->createStub(Config::class);
+        $configStub->method('isEnabled')->willReturn(true);
+        $configStub->method('isMviewSafetyNetEnabled')->willReturn(true);
+        $configStub->method('getMviewDispatchLimit')->willReturn(500);
+        $configStub->method('getMviewChunkSize')->willReturn(100);
+
+        $this->subscriptionManagerStub->method('isChangelogTableReady')->willReturn(true);
+        $connectionMock = $this->createConnectionWithSelectSupport();
+        $connectionMock->method('isTableExists')->willReturn(true);
+        $connectionMock->method('fetchRow')->willReturn(['status' => 'idle', 'version_id' => '10']);
+
+        $this->flagManagerMock->method('getFlagData')
+            ->willReturnMap([
+                [MviewChangelogDispatcher::FLAG_MVIEW_CL_VERSION, '10'],
+                [MviewChangelogDispatcher::FLAG_INVENTORY_CL_VERSION, '20'],
+                [MviewChangelogDispatcher::FLAG_RESERVATION_ID, '30'],
+            ]);
+
+        $connectionMock->method('fetchAll')->willReturn([
+            ['version_id' => '11', 'entity_id' => '101'],
+        ]);
+
+        $stockDispatcherStub = $this->createStub(WatermarkStockDispatcher::class);
+        $stockDispatcherStub->method('isRoutingEnabled')->willReturn(true);
+        $stockDispatcherStub->method('dispatchChangelogDeltas')
+            ->willReturn([
+                'status' => 'error',
+                'total_skus' => 1,
+                'skipped_fresh' => 0,
+                'published_chunks' => 0,
+                'new_inv_version' => 25,
+                'new_res_id' => 30,
+            ]);
+
+        $this->publisherMock->expects($this->once())->method('publish');
+
+        $savedFlags = [];
+        $this->flagManagerMock->expects($this->once())
+            ->method('saveFlag')
+            ->with(MviewChangelogDispatcher::FLAG_MVIEW_CL_VERSION, '11')
+            ->willReturnCallback(static function (string $code, string $val) use (&$savedFlags): void {
+                $savedFlags[$code] = $val;
+            });
+
+        $dispatcher = new MviewChangelogDispatcher(
+            $configStub,
+            $this->resourceConnectionMock,
+            $this->flagManagerMock,
+            $this->subscriptionManagerStub,
+            $this->indexerServiceMock,
+            $this->transientBufferMock,
+            $this->loggerStub,
+            $this->publisherMock,
+            null,
+            $stockDispatcherStub
+        );
+
+        $result = $dispatcher->execute();
+
+        $this->assertSame('partial_failure', $result['status']);
+        $this->assertSame(1, $result['stock_skus']);
+        $this->assertSame([MviewChangelogDispatcher::FLAG_MVIEW_CL_VERSION => '11'], $savedFlags);
     }
 }

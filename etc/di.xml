@@ -12,6 +12,7 @@
             <argument name="transientBuffer" xsi:type="object">MageCopilot\EdgeSync\Api\TransientBufferInterface</argument>
             <argument name="storeManager" xsi:type="object">Magento\Store\Model\StoreManagerInterface</argument>
             <argument name="cache" xsi:type="object">Magento\Framework\App\CacheInterface</argument>
+            <argument name="coalescer" xsi:type="object">MageCopilot\EdgeSync\Service\Stock\StockUpdateCoalescer</argument>
         </arguments>
     </type>
 
@@ -98,11 +99,27 @@
         </arguments>
     </type>
 
+    <type name="MageCopilot\EdgeSync\Service\Stock\StockUpdateCoalescer">
+        <arguments>
+            <argument name="config" xsi:type="object">MageCopilot\EdgeSync\Model\StockSyncConfig</argument>
+        </arguments>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Service\Stock\WatermarkStockDispatcher">
+        <arguments>
+            <argument name="config" xsi:type="object">MageCopilot\EdgeSync\Model\StockSyncConfig</argument>
+            <argument name="publisher" xsi:type="object">Magento\Framework\MessageQueue\PublisherInterface</argument>
+            <argument name="coalescer" xsi:type="object">MageCopilot\EdgeSync\Service\Stock\StockUpdateCoalescer</argument>
+            <argument name="logger" xsi:type="object">Psr\Log\LoggerInterface</argument>
+        </arguments>
+    </type>
+
     <type name="MageCopilot\EdgeSync\Cron\MviewChangelogDispatcher">
         <arguments>
             <argument name="publisher" xsi:type="object">Magento\Framework\MessageQueue\PublisherInterface</argument>
             <argument name="transientBuffer" xsi:type="object">MageCopilot\EdgeSync\Api\TransientBufferInterface</argument>
             <argument name="deltaDispatcher" xsi:type="object">MageCopilot\EdgeSync\Service\ProductDeltaDispatcher</argument>
+            <argument name="watermarkStockDispatcher" xsi:type="object">MageCopilot\EdgeSync\Service\Stock\WatermarkStockDispatcher</argument>
         </arguments>
     </type>
 
@@ -113,11 +130,24 @@
                 sortOrder="100"/>
     </type>
 
+    <type name="MageCopilot\EdgeSync\Plugin\InventoryReservationSyncPlugin">
+        <arguments>
+            <argument name="coalescer" xsi:type="object">MageCopilot\EdgeSync\Service\Stock\StockUpdateCoalescer</argument>
+            <argument name="stockResolver" xsi:type="object">Magento\InventorySalesApi\Api\StockResolverInterface</argument>
+        </arguments>
+    </type>
+
     <!-- Plugin to capture MSI source item saves from admin or ERP -->
     <type name="Magento\InventoryApi\Api\SourceItemsSaveInterface">
         <plugin name="magecopilot_source_items_save_sync_plugin"
                 type="MageCopilot\EdgeSync\Plugin\SourceItemsSaveSyncPlugin"
                 sortOrder="100"/>
+    </type>
+
+    <type name="MageCopilot\EdgeSync\Plugin\SourceItemsSaveSyncPlugin">
+        <arguments>
+            <argument name="coalescer" xsi:type="object">MageCopilot\EdgeSync\Service\Stock\StockUpdateCoalescer</argument>
+        </arguments>
     </type>
 
     <!-- Plugin to capture product deletions and propagate delta purge to Typesense RAM -->

@@ -14,6 +14,7 @@ use MageCopilot\EdgeSync\Model\Queue\Publisher;
 use MageCopilot\EdgeSync\Service\FailureRecorder;
 use MageCopilot\EdgeSync\Service\IndexerService;
 use MageCopilot\EdgeSync\Service\RelationResolver;
+use MageCopilot\EdgeSync\Service\Stock\StockUpdateCoalescer;
 use Magento\InventoryApi\Api\Data\StockInterface;
 use Magento\InventorySalesApi\Api\Data\SalesChannelInterface;
 use Magento\InventorySalesApi\Api\GetProductSalableQtyInterface;
@@ -474,5 +475,139 @@ class ConsumerTest extends TestCase
         $this->assertArrayHasKey(Consumer::CACHE_LAST_CDC_LATENCY_MS_STOCK, $savedKeys);
         $this->assertArrayHasKey(Consumer::CACHE_LAST_PROCESSED_MS_PRODUCT, $savedKeys);
         $this->assertArrayHasKey(Consumer::CACHE_LAST_CDC_LATENCY_MS_PRODUCT, $savedKeys);
+    }
+
+    public function testStaleStockMessageIsSkippedCleanlyWithoutPoisonFailure(): void
+    {
+        $coalescerMock = $this->createMock(StockUpdateCoalescer::class);
+        $coalescerMock->expects($this->once())
+            ->method('filterStaleSkusForConsumer')
+            ->with(['SKU-STALE'], 1, 1_700_000_000_000)
+            ->willReturn([]);
+
+        $this->relationResolverMock->expects($this->never())->method('resolveIds');
+        $this->typesenseClientMock->expects($this->never())->method('updateDocuments');
+        $this->failureRecorderMock->expects($this->never())->method('record');
+
+        $consumer = new Consumer(
+            $this->typesenseClientMock,
+            $this->configStub,
+            $this->relationResolverMock,
+            $this->publisherMock,
+            $this->failureRecorderMock,
+            $this->transientBufferMock,
+            $this->isSalableMock,
+            $this->salableQtyMock,
+            $this->loggerMock,
+            $this->indexerServiceMock,
+            $this->stockResolverMock,
+            null,
+            null,
+            $coalescerMock
+        );
+
+        $consumer->processMessage(json_encode([
+            'skus' => ['SKU-STALE'],
+            'updated_at_ms' => 1_700_000_000_000,
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    public function testPartialTypesenseFailureOnlyRecordsSucceededSkusAndCoalescesParents(): void
+    {
+        $coalescerMock = $this->createMock(StockUpdateCoalescer::class);
+        $coalescerMock->expects($this->once())
+            ->method('filterStaleSkusForConsumer')
+            ->willReturn(['SKU-OK', 'SKU-FAIL']);
+        $coalescerMock->expects($this->once())
+            ->method('recordProcessedSkus')
+            ->with(['SKU-OK'], 1, $this->isInt());
+        $coalescerMock->expects($this->once())
+            ->method('filterParentsForReindex')
+            ->with([9001, 9002])
+            ->willReturn([]);
+
+        $this->relationResolverMock->method('resolveIds')->willReturn(['SKU-OK' => 11, 'SKU-FAIL' => 12]);
+        $this->relationResolverMock->method('resolveParentIds')->with([11, 12])->willReturn([9001, 9002]);
+        $this->isSalableMock->method('execute')->willReturn(true);
+        $this->salableQtyMock->method('execute')->willReturn(4.0);
+        $this->typesenseClientMock->method('updateDocuments')->willReturn([
+            'success' => false,
+            'success_count' => 1,
+            'failed_count' => 1,
+            'items' => [
+                ['success' => true],
+                ['success' => false, 'error' => 'rejected'],
+            ],
+        ]);
+        $this->publisherMock->expects($this->never())->method('publishProductSync');
+
+        $consumer = new Consumer(
+            $this->typesenseClientMock,
+            $this->configStub,
+            $this->relationResolverMock,
+            $this->publisherMock,
+            $this->failureRecorderMock,
+            $this->transientBufferMock,
+            $this->isSalableMock,
+            $this->salableQtyMock,
+            $this->loggerMock,
+            $this->indexerServiceMock,
+            $this->stockResolverMock,
+            null,
+            null,
+            $coalescerMock
+        );
+
+        $consumer->processMessage(json_encode([
+            'skus' => ['SKU-OK', 'SKU-FAIL'],
+            'updated_at_ms' => 1_700_000_000_000,
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    public function testExplicitStockIdInPayloadBypassesStockResolver(): void
+    {
+        $this->stockResolverMock->expects($this->never())->method('execute');
+        $this->relationResolverMock->method('resolveIds')->with(['SKU-EU'])->willReturn(['SKU-EU' => 77]);
+        $this->relationResolverMock->method('resolveParentIds')->willReturn([]);
+        $this->isSalableMock->expects($this->once())->method('execute')->with('SKU-EU', 4)->willReturn(true);
+        $this->salableQtyMock->expects($this->once())->method('execute')->with('SKU-EU', 4)->willReturn(9.0);
+        $this->typesenseClientMock->method('updateDocuments')->willReturn([
+            'success' => true,
+            'success_count' => 1,
+            'failed_count' => 0,
+            'items' => [],
+        ]);
+
+        $coalescerMock = $this->createMock(StockUpdateCoalescer::class);
+        $coalescerMock->expects($this->once())
+            ->method('filterStaleSkusForConsumer')
+            ->with(['SKU-EU'], 4, 1_700_000_000_000)
+            ->willReturn(['SKU-EU']);
+        $coalescerMock->expects($this->once())
+            ->method('recordProcessedSkus')
+            ->with(['SKU-EU'], 4, $this->isInt());
+
+        $consumer = new Consumer(
+            $this->typesenseClientMock,
+            $this->configStub,
+            $this->relationResolverMock,
+            $this->publisherMock,
+            $this->failureRecorderMock,
+            $this->transientBufferMock,
+            $this->isSalableMock,
+            $this->salableQtyMock,
+            $this->loggerMock,
+            $this->indexerServiceMock,
+            $this->stockResolverMock,
+            null,
+            null,
+            $coalescerMock
+        );
+
+        $consumer->processMessage(json_encode([
+            'stock_id' => 4,
+            'skus' => ['SKU-EU'],
+            'updated_at_ms' => 1_700_000_000_000,
+        ], JSON_THROW_ON_ERROR));
     }
 }

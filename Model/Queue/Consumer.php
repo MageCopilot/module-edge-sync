@@ -12,6 +12,7 @@ use MageCopilot\EdgeSync\Model\Config;
 use MageCopilot\EdgeSync\Service\FailureRecorder;
 use MageCopilot\EdgeSync\Service\IndexerService;
 use MageCopilot\EdgeSync\Service\RelationResolver;
+use MageCopilot\EdgeSync\Service\Stock\StockUpdateCoalescer;
 use Magento\Framework\App\CacheInterface;
 use Magento\InventorySalesApi\Api\Data\SalesChannelInterface;
 use Magento\InventorySalesApi\Api\GetProductSalableQtyInterface;
@@ -46,7 +47,8 @@ class Consumer
         private readonly ?IndexerService $indexerService = null,
         private readonly ?StockResolverInterface $stockResolver = null,
         private readonly ?StoreManagerInterface $storeManager = null,
-        private readonly ?CacheInterface $cache = null
+        private readonly ?CacheInterface $cache = null,
+        private readonly ?StockUpdateCoalescer $coalescer = null
     ) {
     }
 
@@ -149,10 +151,20 @@ class Consumer
         }
 
         $stockId = $this->resolveStockId($payload);
+        $eventTimestampMs = $this->extractEventTimestampMs($payload);
+        if ($this->coalescer !== null) {
+            $skus = $this->coalescer->filterStaleSkusForConsumer($skus, $stockId, $eventTimestampMs);
+            if ($skus === []) {
+                $this->logger->debug(
+                    '[MageCopilot_EdgeSync] All SKUs superseded by fresher sync; skipping stale stock message.'
+                );
+                return;
+            }
+        }
+
         $skuMap = $this->relationResolver->resolveIds($skus);
         $lowerSkuMap = $this->buildLowercaseSkuMap($skuMap);
 
-        $eventTimestampMs = $this->extractEventTimestampMs($payload);
         $nowMs = (int) round(microtime(true) * 1000);
         $updatedAtMs = ($eventTimestampMs !== null && $eventTimestampMs <= ($nowMs + 5000))
             ? max($nowMs, $eventTimestampMs)
@@ -223,7 +235,23 @@ class Consumer
 
         $this->propagateStockToStorePartitions($collectionName, $documentsToUpdate);
 
+        if ($this->coalescer !== null) {
+            $succeededSkus = [];
+            foreach ($documentsToUpdate as $idx => $doc) {
+                $item = $res['items'][$idx] ?? null;
+                if ($res['failed_count'] === 0 || (is_array($item) && ($item['success'] ?? false) === true)) {
+                    $succeededSkus[] = (string) $doc['sku'];
+                }
+            }
+            if ($succeededSkus !== []) {
+                $this->coalescer->recordProcessedSkus($succeededSkus, $stockId, $updatedAtMs);
+            }
+        }
+
         $parentIds = $this->relationResolver->resolveParentIds($resolvedIds);
+        if ($this->coalescer !== null && $parentIds !== []) {
+            $parentIds = $this->coalescer->filterParentsForReindex($parentIds);
+        }
         if ($parentIds !== []) {
             if ($this->indexerService === null) {
                 $this->failureRecorder->record(
@@ -496,6 +524,10 @@ class Consumer
      */
     private function resolveStockId(array $payload): int
     {
+        if (isset($payload['stock_id']) && is_numeric($payload['stock_id']) && (int) $payload['stock_id'] > 0) {
+            return (int) $payload['stock_id'];
+        }
+
         if ($this->stockResolver === null) {
             return 1;
         }

@@ -5,6 +5,7 @@ namespace MageCopilot\EdgeSync\Test\Unit\Plugin;
 
 use MageCopilot\EdgeSync\Model\Queue\Publisher;
 use MageCopilot\EdgeSync\Plugin\SourceItemsSaveSyncPlugin;
+use MageCopilot\EdgeSync\Service\Stock\StockUpdateCoalescer;
 use Magento\InventoryApi\Api\Data\SourceItemInterface;
 use Magento\InventoryApi\Api\SourceItemsSaveInterface;
 use PHPUnit\Framework\TestCase;
@@ -65,6 +66,32 @@ class SourceItemsSaveSyncPluginTest extends TestCase
             ->method('publish');
 
         $this->plugin->afterExecute($subject, null, []);
+    }
+
+    public function testAfterExecuteSuppressesDuplicateBurstViaCoalescer(): void
+    {
+        $subject = $this->createStub(SourceItemsSaveInterface::class);
+        $item = $this->createStub(SourceItemInterface::class);
+        $item->method('getSku')->willReturn('SKU-ERP');
+
+        $coalescerMock = $this->createMock(StockUpdateCoalescer::class);
+        $coalescerMock->expects($this->exactly(2))
+            ->method('filterSkusForPublish')
+            ->with(['SKU-ERP'], 1)
+            ->willReturnOnConsecutiveCalls(['SKU-ERP'], []);
+
+        $this->publisherMock->expects($this->once())
+            ->method('publish')
+            ->with($this->callback(static fn (array $payload): bool => $payload['skus'] === ['SKU-ERP']));
+
+        $plugin = new SourceItemsSaveSyncPlugin(
+            $this->publisherMock,
+            $this->loggerMock,
+            $coalescerMock
+        );
+
+        $plugin->afterExecute($subject, null, [$item]);
+        $plugin->afterExecute($subject, null, [$item]);
     }
 }
 

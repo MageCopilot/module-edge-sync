@@ -19,6 +19,10 @@
                 <dispatch_limit>500</dispatch_limit>
                 <chunk_size>100</chunk_size>
                 <massive_batch_threshold>5000</massive_batch_threshold>
+                <stock_coalesce_window_sec>3</stock_coalesce_window_sec>
+                <parent_coalesce_window_sec>5</parent_coalesce_window_sec>
+                <stock_chunk_size>100</stock_chunk_size>
+                <route_inventory_watermarks_to_stock_queue>1</route_inventory_watermarks_to_stock_queue>
             </mview>
             <storefront_branding>
                 <enabled>0</enabled>

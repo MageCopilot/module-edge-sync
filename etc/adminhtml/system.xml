@@ -160,6 +160,37 @@
                     <label>Massive Batch Fallback Threshold</label>
                     <comment>Above this product count, failed AMQP dispatches defer to staggered Mview changelog instead of synchronous sync. Default: 5000.</comment>
                 </field>
+
+                <field id="stock_coalesce_window_sec" translate="label comment" type="text" sortOrder="50" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>SKU Stock Coalesce Window (Seconds)</label>
+                    <validate>validate-digits validate-zero-or-greater</validate>
+                    <comment>Short-window burst coalescing per SKU (0-60s). Set to 0 to disable coalescing. Checkout always validates canonical Magento MSI stock. Default: 3.</comment>
+                </field>
+
+                <field id="parent_coalesce_window_sec" translate="label comment" type="text" sortOrder="60" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Parent Reindex Coalesce Window (Seconds)</label>
+                    <validate>validate-digits validate-zero-or-greater</validate>
+                    <comment>Suppresses duplicate child_stock_change parent product reindex messages within window (0-120s). Set to 0 to disable. Default: 5.</comment>
+                </field>
+
+                <field id="route_inventory_watermarks_to_stock_queue" translate="label comment" type="select" sortOrder="70" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Route Inventory Watermarks to Stock Queue</label>
+                    <source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
+                    <comment>Route pure MSI inventory_cl and inventory_reservation deltas to the lightweight partial-update stock queue instead of full product reindexing.</comment>
+                    <depends>
+                        <field id="safety_net_enabled">1</field>
+                    </depends>
+                </field>
+
+                <field id="stock_chunk_size" translate="label comment" type="text" sortOrder="80" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Stock AMQP Message Chunk Size</label>
+                    <validate>validate-digits validate-greater-than-zero</validate>
+                    <comment>Maximum SKUs per lightweight stock update AMQP message (1-500). Default: 100.</comment>
+                    <depends>
+                        <field id="safety_net_enabled">1</field>
+                        <field id="route_inventory_watermarks_to_stock_queue">1</field>
+                    </depends>
+                </field>
             </group>
 
             <group id="storefront_branding" translate="label" type="text" sortOrder="40" showInDefault="1" showInWebsite="1" showInStore="1">

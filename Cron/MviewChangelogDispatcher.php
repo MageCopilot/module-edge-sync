@@ -8,6 +8,7 @@ use MageCopilot\EdgeSync\Model\Config;
 use MageCopilot\EdgeSync\Service\IndexerService;
 use MageCopilot\EdgeSync\Service\MviewSubscriptionManager;
 use MageCopilot\EdgeSync\Service\ProductDeltaDispatcher;
+use MageCopilot\EdgeSync\Service\Stock\WatermarkStockDispatcher;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
 use Magento\Framework\FlagManager;
@@ -38,6 +39,7 @@ class MviewChangelogDispatcher
      * @param LoggerInterface $logger
      * @param PublisherInterface|null $publisher
      * @param ProductDeltaDispatcher|null $deltaDispatcher
+     * @param WatermarkStockDispatcher|null $watermarkStockDispatcher
      */
     public function __construct(
         private readonly Config $config,
@@ -48,7 +50,8 @@ class MviewChangelogDispatcher
         TransientBufferInterface $transientBuffer,
         private readonly LoggerInterface $logger,
         ?PublisherInterface $publisher = null,
-        ?ProductDeltaDispatcher $deltaDispatcher = null
+        ?ProductDeltaDispatcher $deltaDispatcher = null,
+        private readonly ?WatermarkStockDispatcher $watermarkStockDispatcher = null
     ) {
         $this->resolvedDeltaDispatcher = $deltaDispatcher ?? new ProductDeltaDispatcher(
             $config,
@@ -65,6 +68,7 @@ class MviewChangelogDispatcher
      * @return array{
      *     status: string,
      *     unique_ids: int,
+     *     stock_skus: int,
      *     published_chunks: int,
      *     direct_synced: int,
      *     buffered: int
@@ -76,6 +80,7 @@ class MviewChangelogDispatcher
             return [
                 'status' => 'disabled',
                 'unique_ids' => 0,
+                'stock_skus' => 0,
                 'published_chunks' => 0,
                 'direct_synced' => 0,
                 'buffered' => 0,
@@ -90,7 +95,10 @@ class MviewChangelogDispatcher
         $limit = $this->config->getMviewDispatchLimit();
 
         $allProductIds = [];
-        $pendingWatermarks = [];
+        $productWatermarks = [];
+        $stockWatermarks = [];
+        $routeStockSeparately = $this->watermarkStockDispatcher !== null
+            && $this->watermarkStockDispatcher->isRoutingEnabled();
 
         // 1. Catalog / Price / Category / Rule / CatalogInventory Mview changelog
         // Coordinate with mview_state (used by indexer_update_all_views -> ProductIndexer) to avoid 2x enqueueing
@@ -114,7 +122,7 @@ class MviewChangelogDispatcher
                     : $clWatermark;
 
                 if ($effectiveClWatermark > $clWatermark) {
-                    $pendingWatermarks[self::FLAG_MVIEW_CL_VERSION] = $effectiveClWatermark;
+                    $productWatermarks[self::FLAG_MVIEW_CL_VERSION] = $effectiveClWatermark;
                 }
 
                 [$ids, $newClVersion] = $this->fetchChangelogDelta(
@@ -127,41 +135,56 @@ class MviewChangelogDispatcher
                 );
                 $allProductIds = array_merge($allProductIds, $ids);
                 if ($newClVersion > $effectiveClWatermark) {
-                    $pendingWatermarks[self::FLAG_MVIEW_CL_VERSION] = $newClVersion;
+                    $productWatermarks[self::FLAG_MVIEW_CL_VERSION] = $newClVersion;
                     $advanceMviewStateTo = $newClVersion;
                 }
             }
         }
 
-        // 2. MSI inventory_source_item SQL/ERP changes via Magento core inventory_cl
+        // 2 & 3. MSI inventory_cl and inventory_reservation deltas
         $invClTable = $this->resourceConnection->getTableName('inventory_cl');
-        $invWatermark = $this->readOrInitWatermark(
-            $connection,
-            self::FLAG_INVENTORY_CL_VERSION,
-            $invClTable,
-            'version_id'
-        );
-        if ($invWatermark !== null) {
-            [$ids, $newInvVersion] = $this->fetchInventoryClDelta($connection, $invWatermark, $limit);
-            $allProductIds = array_merge($allProductIds, $ids);
-            if ($newInvVersion > $invWatermark) {
-                $pendingWatermarks[self::FLAG_INVENTORY_CL_VERSION] = $newInvVersion;
-            }
-        }
-
-        // 3. Direct SQL inserts into inventory_reservation
+        $invWatermark = $this->readOrInitWatermark($connection, self::FLAG_INVENTORY_CL_VERSION, $invClTable, 'version_id');
         $resTable = $this->resourceConnection->getTableName('inventory_reservation');
-        $resWatermark = $this->readOrInitWatermark(
-            $connection,
-            self::FLAG_RESERVATION_ID,
-            $resTable,
-            'reservation_id'
-        );
-        if ($resWatermark !== null) {
-            [$ids, $newResId] = $this->fetchReservationDelta($connection, $resWatermark, $limit);
-            $allProductIds = array_merge($allProductIds, $ids);
-            if ($newResId > $resWatermark) {
-                $pendingWatermarks[self::FLAG_RESERVATION_ID] = $newResId;
+        $resWatermark = $this->readOrInitWatermark($connection, self::FLAG_RESERVATION_ID, $resTable, 'reservation_id');
+
+        $stockSkus = 0;
+        $stockHandled = true;
+        $publishedChunks = 0;
+
+        if ($routeStockSeparately) {
+            $stockResult = $this->watermarkStockDispatcher->dispatchChangelogDeltas(
+                $connection,
+                $invWatermark,
+                $resWatermark,
+                $invClTable,
+                $this->resourceConnection->getTableName('inventory_source_item'),
+                $this->resourceConnection->getTableName('inventory_source_stock_link'),
+                $resTable,
+                $limit
+            );
+            $stockSkus = $stockResult['total_skus'];
+            $publishedChunks += $stockResult['published_chunks'];
+            $stockHandled = $stockResult['status'] === 'ok';
+            if ($invWatermark !== null && ($stockResult['new_inv_version'] ?? $invWatermark) > $invWatermark) {
+                $stockWatermarks[self::FLAG_INVENTORY_CL_VERSION] = (int) $stockResult['new_inv_version'];
+            }
+            if ($resWatermark !== null && ($stockResult['new_res_id'] ?? $resWatermark) > $resWatermark) {
+                $stockWatermarks[self::FLAG_RESERVATION_ID] = (int) $stockResult['new_res_id'];
+            }
+        } else {
+            if ($invWatermark !== null) {
+                [$ids, $newInvVersion] = $this->fetchInventoryClDelta($connection, $invWatermark, $limit);
+                $allProductIds = array_merge($allProductIds, $ids);
+                if ($newInvVersion > $invWatermark) {
+                    $productWatermarks[self::FLAG_INVENTORY_CL_VERSION] = $newInvVersion;
+                }
+            }
+            if ($resWatermark !== null) {
+                [$ids, $newResId] = $this->fetchReservationDelta($connection, $resWatermark, $limit);
+                $allProductIds = array_merge($allProductIds, $ids);
+                if ($newResId > $resWatermark) {
+                    $productWatermarks[self::FLAG_RESERVATION_ID] = $newResId;
+                }
             }
         }
 
@@ -170,10 +193,9 @@ class MviewChangelogDispatcher
             static fn(int $id): bool => $id > 0
         )));
 
-        $publishedChunks = 0;
         $directSynced = 0;
         $buffered = 0;
-        $allChunksHandled = true;
+        $productHandled = true;
 
         if ($uniqueIds !== []) {
             $dispatchResult = $this->resolvedDeltaDispatcher->dispatchIds(
@@ -182,24 +204,24 @@ class MviewChangelogDispatcher
                 [],
                 false
             );
-            $publishedChunks = $dispatchResult['published_chunks'];
+            $publishedChunks += $dispatchResult['published_chunks'];
             $directSynced = $dispatchResult['direct_synced'];
             $buffered = $dispatchResult['buffered'];
-            $allChunksHandled = $dispatchResult['status'] === 'ok';
+            $productHandled = $dispatchResult['status'] === 'ok';
 
             $this->logger->info(sprintf(
                 '[MageCopilot_EdgeSync] Mview safety-net processed %d product ID(s) '
                 . '(published_chunks=%d, direct=%d, buffered=%d, watermarks_saved=%s)',
                 count($uniqueIds),
-                $publishedChunks,
+                $dispatchResult['published_chunks'],
                 $directSynced,
                 $buffered,
-                $allChunksHandled ? 'yes' : 'no'
+                $productHandled ? 'yes' : 'no'
             ));
         }
 
-        if ($allChunksHandled) {
-            foreach ($pendingWatermarks as $flagCode => $newWatermark) {
+        if ($productHandled) {
+            foreach ($productWatermarks as $flagCode => $newWatermark) {
                 $this->flagManager->saveFlag($flagCode, (string) $newWatermark);
             }
             if ($advanceMviewStateTo !== null) {
@@ -211,9 +233,18 @@ class MviewChangelogDispatcher
             }
         }
 
+        if ($stockHandled) {
+            foreach ($stockWatermarks as $flagCode => $newWatermark) {
+                $this->flagManager->saveFlag($flagCode, (string) $newWatermark);
+            }
+        }
+
+        $allChunksHandled = $productHandled && $stockHandled;
+
         return [
             'status' => $allChunksHandled ? 'ok' : 'partial_failure',
             'unique_ids' => count($uniqueIds),
+            'stock_skus' => $stockSkus,
             'published_chunks' => $publishedChunks,
             'direct_synced' => $directSynced,
             'buffered' => $buffered,
